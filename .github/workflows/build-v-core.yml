@@ -17,10 +17,10 @@ on:
         type: boolean
         default: false
       revision:
-        description: "SHA Telegram из предыдущего запуска (первый раз оставь пустым)"
+        description: "SHA Telegram 13.0.1 для macos-26-intel. Для автоподбора очисти поле."
         type: string
         required: false
-        default: ""
+        default: "d687db62f3ae6a23ebf11f9db255791d036b5ecd"
 
 permissions:
   contents: read
@@ -575,6 +575,66 @@ jobs:
           PY
           git diff --check -- MODULE.bazel
 
+      - name: Check Display against the installed iPhone SDK
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re, subprocess, sys, tempfile
+
+          # Match only the optional iOS 27.1 division lookup from WindowContent.swift.
+          # Older SDKs cannot type-check this call, even when protected by #available.
+          def main():
+              file = Path('submodules/Display/Source/WindowContent.swift')
+              src = file.read_text()
+              if '.reservedRegions(' not in src:
+                  print('No reservedRegions call in WindowContent.swift. No edit required.')
+                  return
+              pattern = (r'(?m)^(?P<head>[ \t]*fileprivate var activeDivision: CGRect\? \{[ \t]*\n)'
+                         r'(?P<branch>[ \t]*if #available\(iOS 27\.1, \*\) \{[ \t]*\n'
+                         r'[ \t]*return self\.eventView\.reservedRegions\(kind: \.division\)'
+                         r'\.first\(where: \\\.isActive\)\?\.frame[ \t]*\n[ \t]*\}[ \t]*\n)'
+                         r'(?P<tail>[ \t]*return nil[ \t]*\n[ \t]*\})')
+              blocks = list(re.finditer(pattern, src))
+              if len(blocks) != 1:
+                  sys.exit('::error::Unrecognized activeDivision implementation. Inspect WindowContent.swift before editing.')
+              match = blocks[0]
+              xcrun = ['xcrun', '--sdk', 'iphoneos']
+              sdk = subprocess.check_output(xcrun + ['--show-sdk-path'],text=True).strip()
+              print('Probing UIKit in',sdk,flush=True)
+              with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
+                  probe = Path(tmp)/'Probe.swift'
+                  def check(body):
+                      probe.write_text('import UIKit\n@MainActor final class Probe {\n    let eventView = UIView()\n'+body+'\n}\n')
+                      return subprocess.run(xcrun + ['swiftc','-typecheck','-swift-version','5','-sdk',sdk,
+                                                      '-target','arm64-apple-ios15.0',str(probe)],
+                                            stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+                  result = check(match.group())
+                  if result.returncode == 0:
+                      print('Native UIView.reservedRegions is available. Source unchanged.')
+                      return
+                  if "has no member 'reservedRegions'" not in result.stdout:
+                      print(result.stdout)
+                      sys.exit('::error::Unrelated Swift probe failure. Source unchanged.')
+                  fallback = match['head'] + match['tail']
+                  checked = check(fallback)
+                  if checked.returncode:
+                      print(checked.stdout)
+                      sys.exit('::error::Swift could not type-check the existing nil fallback.')
+                  updated = src[:match.start()] + fallback + src[match.end():]
+                  test = Path(tmp)/file.name
+                  test.write_text(updated)
+                  subprocess.run(xcrun+['swiftc','-frontend','-parse','-sdk',sdk,
+                                        '-target','arm64-apple-ios15.0',str(test)],check=True)
+                  file.write_text(updated)
+                  print('Display: Swift probe passed with activeDivision returning nil on this SDK.')
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                      print('\nDisplay · SDK lacks reservedRegions. Native division detection disabled for this build.',file=f)
+          main()
+          PY
+          git diff --check -- submodules/Display/Source/WindowContent.swift
+
       - name: Restore dependency downloads only
         if: ${{ !inputs.check_only }}
         uses: actions/cache/restore@v6
@@ -628,7 +688,7 @@ jobs:
               import json
               conf=json.load(f)
           secrets=[str(conf[k]) for k in ('api_id','api_hash')]
-          rule=re.compile(r'(^ERROR:|fatal error:|: error:|^ld: |^clang: error:|^CMake Error|^error(\[E\d+\])?:|bad cpu type in executable|no space left on device|killed: 9|out of memory|^.*Exception: )',re.I)
+          rule=re.compile(r'(^ERROR:|fatal error:|: error:|^ld: (?!warning:)|^clang: error:|^CMake Error|^error(\[E\d+\])?:|bad cpu type in executable|no space left on device|killed: 9|out of memory|^.*Exception: )',re.I)
           seen=set()
           hits=[]
           with log.open(errors='replace') as f:
