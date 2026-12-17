@@ -433,6 +433,148 @@ jobs:
           PY
           git -C build-system/bazel-rules/rules_apple diff --check
 
+      - name: Set Bazel action environment and bound TD parallelism
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re, subprocess, sys
+          home = Path(os.environ["RUNNER_TEMP"]) / "vc-action-home"
+          home.mkdir(mode=0o700, exist_ok=True)
+          if not home.is_absolute() or re.search(r'[^A-Za-z0-9_./+-]',str(home)):
+              sys.exit('::error::Unexpected runner temp path')
+          # Bazel actions do not necessarily inherit the environment of the Actions shell.
+          prefix = subprocess.check_output(['brew','--prefix'],text=True).strip()
+          if prefix not in ('/opt/homebrew','/usr/local'):
+              sys.exit('::error::Unexpected Homebrew prefix')
+          env = dict(HOME=str(home), PATH=prefix+'/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin',
+                     HOMEBREW_NO_AUTO_UPDATE='1')
+          with Path('.bazelrc').open('a') as rc:
+              for flag in ('action_env','host_action_env'):
+                  for key,value in env.items():
+                      print(f'build --{flag}={key}={value}',file=rc)
+          subprocess.run(['/usr/bin/env','-i',*[k+'='+v for k,v in env.items()],
+                          '/bin/bash','-ec','test -d "$HOME"; command -v sysctl; brew --prefix; cmake --version'],check=True)
+          # Limit both nested Make invocations even if a rule resets PATH.
+          td = Path('third-party/td/build-td-bazel.sh')
+          src = td.read_text()
+          src, count = re.subn(r'-j\s*\$\((?:/usr/sbin/)?sysctl\s+-n\s+hw\.ncpu\)', '-j2',src)
+          if count:
+              td.write_text(src)
+              subprocess.run(['/bin/bash','-n',str(td)],check=True)
+          print('TD nested Make job limits applied:',count)
+          if count != 2:
+              print('::warning::TD build script differs from Telegram 13.0.1. Check nested Make jobs.')
+          PY
+          git diff --check -- third-party/td/build-td-bazel.sh
+
+      - name: Verify native WASI SDK and test reference_core_wasm
+        working-directory: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json, os, platform, re, subprocess, sys, tempfile
+
+          def fail(reason):
+              sys.exit('::error::WASI SDK: '+reason)
+
+          def download(url, out, *, api=False):
+              cmd=['curl','-fsSL','--proto','=https','--proto-redir','=https',
+                   '--retry','3','--connect-timeout','20','--max-time','420','-o',str(out)]
+              auth=None
+              if api:
+                  # Never pass the GitHub token to a release CDN or to the compiler.
+                  cmd += ['-H','Accept: application/vnd.github+json','-H','@-']
+                  auth=('Authorization: Bearer '+os.environ['GH_TOKEN']+'\n').encode()
+                  cmd.remove('-fsSL')
+                  cmd.append('-fsS')
+              subprocess.run(cmd+[url],check=True,input=auth,env={k:v for k,v in os.environ.items() if k!='GH_TOKEN'})
+
+          def prepare():
+              arch=platform.machine()
+              if arch not in ('arm64','x86_64'):
+                  fail('unsupported runner '+arch)
+              module=Path('MODULE.bazel')
+              source=module.read_text()
+              blocks=list(re.finditer(r'(?ms)^http_archive\s*\(\s*name\s*=\s*["\x27]wasi_sdk_macos["\x27]\s*,.*?^\s*\)',source))
+              if len(blocks)!=1:
+                  fail('expected one wasi_sdk_macos http_archive in MODULE.bazel')
+              block=blocks[0]
+              old=block.group()
+              base='https://github.com/WebAssembly/wasi-sdk/releases/download/'
+              url=re.search(re.escape(base)+r'(wasi-sdk-[0-9.]+)/((wasi-sdk-[0-9.]+)-(arm64|x86_64)-macos)\.tar\.gz',old)
+              sha=re.search(r'\bsha256\s*=\s*["\x27]([a-fA-F0-9]{64})["\x27]',old)
+              if not url or not sha or old.count(url[2])!=2:
+                  fail('unexpected WASI release, SHA256 or strip_prefix in MODULE.bazel')
+              tag, original, version, original_arch=url.groups()
+              prefix=version+'-'+arch+'-macos'
+              name=prefix+'.tar.gz'
+              target=base+tag+'/'+name
+              expected=sha[1].lower()
+              dist=Path(os.environ['RUNNER_TEMP']).resolve()/'v-wasi-dist'
+              dist.mkdir(exist_ok=True)
+              print('WASI SDK:',original,'->',prefix,flush=True)
+              if arch != original_arch:
+                  meta=dist/'release.json'
+                  download('https://api.github.com/repos/WebAssembly/wasi-sdk/releases/tags/'+tag,meta,api=True)
+                  release=json.loads(meta.read_text())
+                  asset=next((item for item in release['assets'] if item['name']==name and item['browser_download_url']==target),None)
+                  if release.get('tag_name')!=tag or not asset:
+                      fail(name+' unavailable. Use a runner matching '+original_arch+' for this revision.')
+                  digest=asset.get('digest') or ''
+                  if not re.fullmatch('sha256:[0-9a-f]{64}',digest):
+                      fail('missing official SHA256 for '+name+'; refusing to run it')
+                  expected=digest.split(':')[1]
+              os.environ.pop('GH_TOKEN',None)
+              archive=dist/name
+              download(target,archive)
+              h=hashlib.sha256()
+              with archive.open('rb') as f:
+                  for chunk in iter(lambda:f.read(1024*1024),b''):
+                      h.update(chunk)
+              if h.hexdigest()!=expected:
+                  archive.unlink()
+                  fail('wrong SHA256 for '+name)
+              print('Verified',name,expected,flush=True)
+              with tempfile.TemporaryDirectory(dir=dist) as temp:
+                  subprocess.run(['tar','-xzf',str(archive),'-C',temp],check=True)
+                  sdk=Path(temp)/prefix
+                  compiler=sdk/'bin/clang++'
+                  if not compiler.is_file():
+                      fail('no clang++ under '+prefix)
+                  subprocess.run(['file','-L',str(compiler)],check=True)
+                  subprocess.run([str(compiler),'--version'],check=True)
+                  calls=Path('submodules/TgVoipWebrtc/tgcalls/tgcalls')
+                  files=[calls/'v2wasm'/cpp for cpp in ('ReferenceCallCore.cpp','SignalingFraming.cpp','CoreGzip.cpp','wasm_module_entry.cpp','reference_core_factory.cpp')]
+                  files.insert(4,calls/'third-party/json11.cpp')
+                  exact=all(p.is_file() for p in files)
+                  if not exact:
+                      print('::warning::Different tgcalls sources; testing the WASI compiler with a minimal module')
+                      files=[Path(temp)/'test.cpp']
+                      files[0].write_text('extern "C" int check() { return 1; }')
+                  out=Path(temp)/'probe.wasm'
+                  subprocess.run([str(compiler),'--target=wasm32-wasip1','--sysroot='+str(sdk/'share/wasi-sysroot'),
+                                  '-std=c++17','-Oz','-flto','-fno-exceptions','-fno-rtti','-mexec-model=reactor',
+                                  '-Wl,--no-entry,--strip-all','-I'+str(calls),*map(str,files),'-o',str(out)],check=True)
+                  if out.read_bytes()[:8]!=b'\x00asm\x01\x00\x00\x00':
+                      fail('invalid WebAssembly output')
+              updated=old.replace(original,prefix).replace(sha[1],expected)
+              module.write_text(source[:block.start()]+updated+source[block.end():])
+              with Path('.bazelrc').open('a') as rc:
+                  print('\nbuild --distdir='+str(dist),file=rc)
+              result=('TgVoipWebrtc reference_core_wasm' if exact else 'WASM compiler')+' probe passed'
+              print(result)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                  print('\n'+prefix+' · '+result,file=f)
+
+          prepare()
+          PY
+          git diff --check -- MODULE.bazel
+
       - name: Restore dependency downloads only
         if: ${{ !inputs.check_only }}
         uses: actions/cache/restore@v6
@@ -467,10 +609,45 @@ jobs:
             if grep -Fq -- "[--$option]" ../build-help.txt; then args+=("--$option"); fi
           done
           df -h .
-          if grep -Fq '[--cacheDir' ../make-help.txt || grep -Fq '[--cacheHost' ../make-help.txt; then
-            python3 -u build-system/Make/Make.py "${args[@]}"
+          log="$RUNNER_TEMP/vc-compile.log"
+          trap 'rm -f "$config" "$log"' EXIT
+          if ! grep -Fq '[--cacheDir' ../make-help.txt && ! grep -Fq '[--cacheHost' ../make-help.txt; then
+            args=(--cacheDir="$RUNNER_TEMP/v-disk" "${args[@]}")
+          fi
+          if python3 -u build-system/Make/Make.py "${args[@]}" 2>&1 | tee "$log"; then
+            echo "Bazel compilation completed"
           else
-            python3 -u build-system/Make/Make.py --cacheDir="$RUNNER_TEMP/v-disk" "${args[@]}"
+            code=$?
+            df -h . || true
+            python3 - "$log" "$config" <<'PY' || true
+          import os, re, sys
+          from pathlib import Path
+          log=Path(sys.argv[1])
+          # Repeat a bounded, redacted excerpt in the existing job log. No raw log artifacts.
+          with open(sys.argv[2]) as f:
+              import json
+              conf=json.load(f)
+          secrets=[str(conf[k]) for k in ('api_id','api_hash')]
+          rule=re.compile(r'(^ERROR:|fatal error:|: error:|^ld: |^clang: error:|^CMake Error|^error(\[E\d+\])?:|bad cpu type in executable|no space left on device|killed: 9|out of memory|^.*Exception: )',re.I)
+          seen=set()
+          hits=[]
+          with log.open(errors='replace') as f:
+              for row in f:
+                  line=re.sub(r'\x1b\[[0-9;]*[a-zA-Z]','',row).strip()
+                  if 'HOME must be set to run brew' in line or not rule.search(line): continue
+                  for secret in secrets:
+                      if secret: line=line.replace(secret,'***')
+                  if line in seen: continue
+                  seen.add(line)
+                  hits.append(line[:650])
+                  if len(hits)>=12: break
+          if hits:
+              print('---- First Bazel / compiler errors ----')
+              for line in hits: print('V-Core | '+line)
+          else:
+              print('No recognized error line. Inspect the output before the Python traceback.')
+          PY
+            exit "$code"
           fi
 
       - name: Inspect arm64 app and encrypt IPA
