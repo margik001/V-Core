@@ -1,0 +1,504 @@
+name: V-Core • iPhone
+on:
+  workflow_dispatch:
+    inputs:
+      machine:
+        description: "Mac для сборки iPhone"
+        type: choice
+        required: true
+        default: macos-26-intel
+        options:
+          - macos-26-intel
+          - xcode-27
+          - macos-26
+          - macos-15
+      check_only:
+        description: "Проверить исходники и инструменты без сборки и без ключей"
+        type: boolean
+        default: false
+      revision:
+        description: "SHA Telegram из предыдущего запуска (первый раз оставь пустым)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+concurrency:
+  group: v-core-iphone
+  cancel-in-progress: false
+
+jobs:
+  iphone:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.repository == 'maysondl41/V-Core'
+    runs-on: ${{ inputs.machine }}
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUNDLE_ID: com.maysondl41.VCore
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      GIT_TERMINAL_PROMPT: '0'
+
+    steps:
+      - name: Confirm Mac is online
+        run: |
+          echo "Runner online"
+          sw_vers
+          uname -m
+          xcodebuild -version
+          df -h .
+      - name: Validate secrets before downloading Telegram
+        if: ${{ !inputs.check_only }}
+        env:
+          API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          PASSWORD: ${{ secrets.V_IPA_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          a, b, p = (os.environ[k] for k in ('API_ID','API_HASH','PASSWORD'))
+          if not re.fullmatch('[1-9][0-9]{0,9}', a) or int(a) > 2147483647:
+              sys.exit('::error::Check TELEGRAM_API_ID in V-Core repository secrets')
+          if not re.fullmatch('[0-9a-fA-F]{32}', b):
+              sys.exit('::error::Check TELEGRAM_API_HASH in V-Core repository secrets')
+          if not re.fullmatch('[!-~]{16,128}', p) or p.lower() == b.lower():
+              sys.exit('::error::Add a separate random V_IPA_PASSWORD (16-128 printable ASCII characters without spaces)')
+          PY
+
+      - name: Match official Telegram to installed Xcode
+        id: source
+        env:
+          REQUESTED: ${{ inputs.revision }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          df -h .
+          python3 - <<'PY'
+          import concurrent.futures as cf, json, os, re, subprocess, sys, time, urllib.request
+          from pathlib import Path
+          repo = 'TelegramMessenger/Telegram-iOS'
+          base = 'https://api.github.com/repos/' + repo
+          def fetch(url):
+              headers = {'User-Agent':'V-Core-build'}
+              if url.startswith(base + '/'):
+                  headers['Authorization'] = 'Bearer ' + os.environ['GH_TOKEN']
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers=headers),timeout=25) as f:
+                          return json.load(f)
+                  except (OSError,ValueError):
+                      if attempt == 2: raise
+                      time.sleep(2**attempt)
+          def norm(s):
+              parts = [int(x) for x in s.split('.')]
+              while len(parts)>2 and parts[-1]==0: parts.pop()
+              return tuple(parts)
+          xc = {}
+          for app in sorted(set(p.resolve() for p in Path('/Applications').glob('Xcode*.app'))):
+              if not re.fullmatch(r'Xcode(?:_[0-9.]+)?\.app',app.name): continue
+              dev = app/'Contents/Developer'
+              if not dev.is_dir(): continue
+              version = subprocess.check_output(['xcodebuild','-version'],env=dict(os.environ,DEVELOPER_DIR=str(dev)),text=True).split()[1]
+              xc[norm(version)] = (version, app)
+          print('Available Xcode:', [v for v,_ in xc.values()])
+          if not xc: sys.exit('::error::No stable Xcode installation found')
+          pin = os.environ.get('REQUESTED','').strip().lower()
+          if pin and not re.fullmatch('[0-9a-f]{40}',pin): sys.exit('::error::Expected a full 40-character Telegram commit SHA')
+          head = fetch(base+'/commits/master')['sha']
+          if pin:
+              if pin != head and fetch(base+'/compare/'+pin+'...'+head+'?per_page=1')['status'] not in ('ahead','identical'):
+                  sys.exit('::error::SHA is not an ancestor of official master')
+              candidates = [pin]
+          else:
+              changes = fetch(base+'/commits?sha='+head+'&path=versions.json&per_page=100')
+              # The parent of an Xcode bump is the last commit before that bump.
+              candidates = list(dict.fromkeys([head]+[x['parents'][0]['sha'] for x in changes if x['parents']]))
+          def inspect(sha):
+              data = fetch('https://raw.githubusercontent.com/'+repo+'/'+sha+'/versions.json')
+              return sha, data
+          def choose():
+              with cf.ThreadPoolExecutor(max_workers=5) as pool:
+                  for i in range(0,len(candidates),5):
+                      for sha,d in pool.map(inspect,candidates[i:i+5]):
+                          key = norm(str(d['xcode']))
+                          if key in xc and int(str(d.get('macos','0')).split('.')[0]) <= int(subprocess.check_output(['sw_vers','-productVersion'],text=True).split('.')[0]):
+                              return sha,d,xc[key]
+              sys.exit('::error::No exact match between versions.json and this runner. See the installed Xcodes above.')
+          sha,versions,(version,app) = choose()
+          assert re.fullmatch('[0-9a-f]{40}',sha)
+          message = 'Telegram {} · Xcode {} · Bazel {}'.format(versions['app'],version,str(versions['bazel']).split(':')[0])
+          print(message,sha)
+          Path('selected.json').write_text(json.dumps(versions))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('### V-Core / arm64\n'+message+'\n\n[Telegram source](https://github.com/'+repo+'/tree/'+sha+') · SHA `'+sha+'`',file=f)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: print('sha='+sha,file=f)
+          with open(os.environ['GITHUB_ENV'],'a') as f: print('DEVELOPER_DIR='+str(app/'Contents/Developer'),file=f)
+          PY
+
+      - name: Fetch exact source and its submodules
+        env:
+          SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          git init -q upstream
+          cd upstream
+          git remote add origin https://github.com/TelegramMessenger/Telegram-iOS.git
+          retry() { "$@" || { sleep 8; "$@"; }; }
+          retry git fetch -q --no-tags --depth=1 origin "$SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SHA"
+          git config --global url."https://github.com/".insteadOf git@github.com:
+          retry git -c protocol.file.allow=never submodule update --init --recursive --depth=1 --jobs=4
+          git submodule status --recursive > ../submodules.txt
+          if grep -Eq '^[-+U]' ../submodules.txt; then echo '::error::Incomplete submodule tree'; exit 1; fi
+          python3 -c 'import json; assert json.load(open("versions.json")) == json.load(open("../selected.json"))'
+          test -d build-system/fake-codesigning
+          python3 build-system/Make/Make.py --help > ../make-help.txt
+          python3 build-system/Make/Make.py --cacheDir="$RUNNER_TEMP/v-disk" build --help > ../build-help.txt
+          for flag in configurationPath codesigningInformationPath configuration buildNumber; do
+            grep -q -- "--$flag" ../build-help.txt || { cat ../build-help.txt; exit 1; }
+          done
+          if ! command -v 7zz >/dev/null && ! command -v 7z >/dev/null; then brew install sevenzip; fi
+          echo "ARCHIVER=$(command -v 7zz || command -v 7z)" >> "$GITHUB_ENV"
+          df -h .
+      - name: Verify architecture-specific Bazel before compilation
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          python3 - <<'PYBAZEL'
+          import hashlib, json, os, re, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path('build-system/Make').resolve()))
+          from BuildEnvironment import is_apple_silicon
+          path = Path('versions.json')
+          data = json.loads(path.read_text())
+          version, original = data['bazel'].split(':', 1)
+          if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)+(?:[-a-zA-Z0-9.]*)', version) or not re.fullmatch(r'[0-9a-fA-F]{64}', original):
+              sys.exit('::error::Unexpected Bazel version format')
+          arch = 'arm64' if is_apple_silicon() else 'x86_64'
+          name = f'bazel-{version}-darwin-{arch}'
+          url = f'https://github.com/bazelbuild/bazel/releases/download/{version}/{name}'
+          def download(url, dest):
+              subprocess.run(['curl','--fail','--location','--silent','--show-error','--retry','3','--connect-timeout','20','--max-time','600','--output',str(dest),url],check=True)
+          folder = Path('build-input')
+          folder.mkdir(exist_ok=True)
+          binary = folder / name
+          checksum = folder / (name + '.sha256')
+          temp = folder / (name + '.partial')
+          try:
+              download(url + '.sha256', checksum)
+              fields = checksum.read_text().split()
+              if not fields or not re.fullmatch(r'[0-9a-fA-F]{64}', fields[0]):
+                  sys.exit('::error::Invalid official Bazel checksum')
+              expected = fields[0].lower()
+              if arch == 'arm64' and expected != original.lower():
+                  sys.exit('::error::Official ARM Bazel checksum differs from Telegram pin')
+              download(url, temp)
+              with temp.open('rb') as f:
+                  actual = hashlib.file_digest(f, 'sha256').hexdigest() if hasattr(hashlib, 'file_digest') else hashlib.sha256(f.read()).hexdigest()
+              if actual != expected:
+                  sys.exit('::error::Downloaded Bazel failed official SHA256 verification')
+              temp.chmod(0o755)
+              temp.replace(binary)
+              reported = subprocess.check_output([str(binary.resolve()), '--version'], text=True).strip()
+              if reported != 'bazel ' + version:
+                  sys.exit('::error::Unexpected Bazel executable version: ' + reported)
+              data['bazel'] = version + ':' + expected
+              path.write_text(json.dumps(data, indent=2) + '\n')
+              print(f'Bazel {version} darwin-{arch}: SHA256 verified ({expected})')
+          finally:
+              temp.unlink(missing_ok=True)
+              checksum.unlink(missing_ok=True)
+          PYBAZEL
+
+      - name: Prepare app-only build for local signing
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+          from pathlib import Path
+          config = json.loads(Path('build-system/appstore-configuration.json').read_text())
+          if not {'api_id','api_hash','team_id','bundle_id'} <= set(config):
+              sys.exit('::error::Unrecognized Telegram configuration schema')
+          config.update(bundle_id=os.environ['BUNDLE_ID'],team_id='VCORE00001',
+                        api_id='1',api_hash='0'*32,is_internal_build='false',
+                        is_appstore_build='false',enable_siri=False,enable_icloud=False,
+                        app_specific_url_scheme='vcore')
+          Path('../template.json').write_text(json.dumps(config))
+          b = Path('Telegram/BUILD')
+          src = b.read_text()
+          for key in ('disableExtensions','disableProvisioningProfiles'):
+              pattern = r'(\bbool_flag\(\s*name\s*=\s*"'+key+r'"\s*,\s*build_setting_default\s*=\s*)(?:False|True)'
+              src, n = re.subn(pattern,r'\g<1>True',src)
+              if n != 1: sys.exit('::error::Review Telegram/BUILD flag '+key)
+          b.write_text(src)
+          # Only modify the temporary checkout. Sideloadly signs the finished app.
+          p = Path('build-system/bazel-rules/rules_apple/apple/internal/codesigning_support.bzl')
+          if not p.is_file(): sys.exit('::error::Check location of vendored rules_apple')
+          src = p.read_text()
+          for name, result in [('_validate_provisioning_profile','None'),('_should_sign_bundles','False')]:
+              pattern = r'(?m)(^def '+name+r'\([^)]*\):[ \t]*\n)'
+              src,n = re.subn(pattern,r'\g<1>    return '+result+'  # V-Core: signed after packaging\n',src)
+              print(name, 'adapted' if n else 'not present')
+              if not n and ('def '+name+'(') in src:
+                  sys.exit('::error::Review signature of '+name)
+          p.write_text(src)
+          # A free profile may lack App Groups. Fall back to the app's own directory.
+          paths = subprocess.run(['git','grep','-lz','-E',r'containerURL[[:space:]]*\(|containerURLForSecurityApplicationGroupIdentifier:', '--','Telegram','submodules'],stdout=subprocess.PIPE)
+          if paths.returncode > 1: sys.exit('::error::Cannot inspect App Groups')
+          edits = 0
+          for rel in paths.stdout.decode().split('\0'):
+              path = Path(rel)
+              if path.suffix not in ('.swift','.m','.mm'): continue
+              data = path.read_text()
+              if path.suffix == '.swift':
+                  pat = r'\bFileManager\s*\.\s*default\s*\.\s*containerURL\s*\(\s*forSecurityApplicationGroupIdentifier\s*:'
+                  new = data
+                  for match in reversed(list(re.finditer(pat,data))):
+                      if '//' in data[data.rfind('\n',0,match.start())+1:match.start()]: continue
+                      depth = 1
+                      for i in range(match.end(),len(data)):
+                          c = data[i]
+                          if c == '\n': break
+                          depth += (c=='(') - (c==')')
+                          if depth == 0:
+                              original = data[match.start():i+1]
+                              replacement = '('+original+' ?? (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)))'
+                              new = new[:match.start()]+replacement+new[i+1:]
+                              break
+              else:
+                  pat = r'\[\[NSFileManager defaultManager\]\s+containerURLForSecurityApplicationGroupIdentifier:\s*(?:[^\[\]\n]|\[[^\[\]\n]*\])+\]'
+                  new = re.sub(pat,lambda m: '('+m[0]+' ?: [[NSFileManager defaultManager] URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:NULL])',data)
+              if new != data:
+                  edits += 1
+                  print('Private container fallback:',rel)
+                  path.write_text(new)
+          if not edits: print('::warning::No recognized App Group calls. Check launch on a free profile.')
+          with Path('.bazelrc').open('a') as rc:
+              print('\nbuild --//Telegram:disableExtensions=true',file=rc)
+              print('build --//Telegram:disableProvisioningProfiles=true',file=rc)
+              print('build --features=disable_legacy_signing',file=rc)
+              print('build --jobs=3',file=rc)
+              print('build --repository_cache='+os.environ['RUNNER_TEMP']+'/v-repos',file=rc)
+          PY
+          git diff --check
+          git -C build-system/bazel-rules/rules_apple diff --check
+          git diff --stat
+          echo "Source preparation passed. No signing certificates imported." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure unsigned build without APNs
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import ast, re, sys
+
+          # Only this temporary checkout is used for the unsigned, app-only target.
+          build = Path('Telegram/BUILD').read_text()
+          if not re.search(r"""aps_fragment\s*=\s*["']{2}\s+if\s+telegram_aps_environment\s*==\s*["']{2}\s+else""", build):
+              sys.exit('::error::Telegram/BUILD does not recognize an empty APNs environment. Review this revision.')
+          needle = 'Could not find a valid aps-environment entitlement'
+          hits = []
+          for p in Path('build-system/Make').rglob('*.py'):
+              source = p.read_text()
+              if needle not in source:
+                  continue
+              tree = ast.parse(source)
+              parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Constant) and isinstance(node.value, str) and needle in node.value:
+                      hits.append((p, source, node, parents))
+          if len(hits) != 1:
+              sys.exit('::error::Expected one APNs profile diagnostic, found '+str(len(hits)))
+          p, source, node, parents = hits[0]
+          print(f'APNs check in {p}:{node.lineno}')
+          def stop(reason):
+              sys.exit(f'::error::{p}:{node.lineno} {reason}. Check APNs profile logic for this revision.')
+          stmt = node
+          while not isinstance(stmt, ast.stmt):
+              stmt = parents[stmt]
+          block = parents[stmt]
+          fn = block
+          while fn in parents and not isinstance(fn, ast.FunctionDef):
+              fn = parents[fn]
+          if not isinstance(fn, ast.FunctionDef):
+              stop('Unexpected scope')
+          print('APNs function:',fn.name)
+          def callname(s):
+              if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
+                  return ast.unparse(s.value.func)
+              return ''
+          end = stmt
+          if callname(stmt) in ('print','logging.error'):
+              body = next((b for b in (getattr(block,'body',[]),getattr(block,'orelse',[])) if stmt in b),[])
+              if not body or body[-1] is stmt:
+                  stop('No matching exit')
+              end = body[body.index(stmt)+1]
+          if not isinstance(end, ast.Raise) and callname(end) not in ('sys.exit','exit','quit'):
+              stop('Unexpected error handler')
+          if isinstance(block, ast.If):
+              print('APNs guard:',ast.unparse(block.test))
+              names = [ast.unparse(n) for n in ast.walk(block.test) if isinstance(n,(ast.Name,ast.Attribute))
+                       and re.fullmatch(r'(?:self\.)?_*aps_?environment',ast.unparse(n),re.I)]
+          else:
+              names = []
+          if not names:
+              names = [n.id for n in ast.walk(fn) if isinstance(n,ast.Name)
+                       and isinstance(n.ctx,ast.Store) and re.fullmatch(r'_*aps_?environment',n.id,re.I)]
+          if (p.name == 'Make.py' and fn.name == 'resolve_configuration'
+                  and isinstance(block, ast.If) and stmt in block.body
+                  and ast.unparse(block.test) == 'codesigning_data.aps_environment is None'):
+              fix = """import dataclasses as _vc_dataclasses
+          if isinstance(codesigning_data, tuple) and hasattr(codesigning_data, '_replace'):
+              codesigning_data = codesigning_data._replace(aps_environment='')
+          elif _vc_dataclasses.is_dataclass(codesigning_data):
+              codesigning_data = _vc_dataclasses.replace(codesigning_data, aps_environment='')
+          else:
+              codesigning_data.aps_environment = ''
+          print('V-Core: APNs omitted for unsigned iPhone build')"""
+          elif re.match(r'^_*(?:get|find|read|extract|resolve|load|parse)_aps_environment(?:_|$)',fn.name):
+              fix = "return ''"
+          elif len(set(names)) == 1:
+              fix = names[0] + " = ''"
+          elif 'aps' in fn.name.lower() and 'environment' in fn.name.lower():
+              fix = "return ''"
+          else:
+              stop('Cannot identify APNs variable')
+          lines = source.splitlines(keepends=True)
+          indent = lines[stmt.lineno-1][:stmt.col_offset]
+          if indent.strip() or lines[end.end_lineno-1][end.end_col_offset:].strip().split('#')[0].strip():
+              stop('Compound statement')
+          lines[stmt.lineno-1:end.end_lineno] = [indent + line + '\n' for line in fix.splitlines()]
+          updated = ''.join(lines)
+          compile(updated,str(p),'exec')
+          p.write_text(updated)
+          print(f'V-Core unsigned mode: {p}:{stmt.lineno} in {fn.name} uses empty APNs environment')
+          PY
+          git diff --check -- build-system/Make
+
+      - name: Restore dependency downloads only
+        if: ${{ !inputs.check_only }}
+        uses: actions/cache/restore@v6
+        id: deps
+        with:
+          path: ${{ runner.temp }}/v-repos
+          key: vc-deps-2-${{ runner.arch }}-${{ steps.source.outputs.sha }}
+          restore-keys: |
+            vc-deps-2-${{ runner.arch }}-
+
+      - name: Build Telegram release_arm64 with Bazel
+        if: ${{ !inputs.check_only }}
+        working-directory: upstream
+        env:
+          API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          set -euo pipefail
+          umask 077
+          config="$RUNNER_TEMP/v-config.json"
+          trap 'rm -f "$config"' EXIT
+          python3 - "$config" <<'PY'
+          import json, os, sys
+          with open('../template.json') as f: data=json.load(f)
+          data.update(api_id=os.environ['API_ID'], api_hash=os.environ['API_HASH'])
+          with open(sys.argv[1],'w') as f: json.dump(data,f)
+          PY
+          unset API_HASH API_ID
+          args=(build --configurationPath="$config" --codesigningInformationPath="$PWD/build-system/fake-codesigning"
+                --buildNumber="$((100000 + GITHUB_RUN_NUMBER))" --configuration=release_arm64)
+          for option in disableExtensions disableProvisioningProfiles; do
+            if grep -Fq -- "[--$option]" ../build-help.txt; then args+=("--$option"); fi
+          done
+          df -h .
+          if grep -Fq '[--cacheDir' ../make-help.txt || grep -Fq '[--cacheHost' ../make-help.txt; then
+            python3 -u build-system/Make/Make.py "${args[@]}"
+          else
+            python3 -u build-system/Make/Make.py --cacheDir="$RUNNER_TEMP/v-disk" "${args[@]}"
+          fi
+
+      - name: Inspect arm64 app and encrypt IPA
+        if: ${{ !inputs.check_only }}
+        env:
+          PASSWORD: ${{ secrets.V_IPA_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          stage="$RUNNER_TEMP/v-stage"
+          mkdir -p "$stage" "$RUNNER_TEMP/v-out"
+          cd upstream
+          result="bazel-bin/Telegram/Telegram.ipa"
+          if [[ -s "$result" ]]; then
+            ditto -x -k "$result" "$stage"
+          elif [[ -d bazel-bin/Telegram/Telegram.app ]]; then
+            mkdir -p "$stage/Payload"
+            ditto bazel-bin/Telegram/Telegram.app "$stage/Payload/Telegram.app"
+          else
+            echo "::error::Telegram.ipa not found in bazel-bin/Telegram"
+            find -L bazel-bin/Telegram -maxdepth 4 \( -name '*.ipa' -o -name '*.app' \) -print
+            exit 1
+          fi
+          cd "$stage"
+          apps=(Payload/*.app)
+          test "${#apps[@]}" = 1
+          app="${apps[0]}"
+          test -d "$app"
+          plist="$app/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = "$BUNDLE_ID"
+          executable=$(plutil -extract CFBundleExecutable raw "$plist")
+          xcrun lipo -verify_arch arm64 "$app/$executable"
+          xcrun vtool -show-build "$app/$executable" | grep -E 'platform[[:space:]]+IOS[[:space:]]*$'
+          rm -rf "$app/PlugIns" "$app/Watch" "$app/AppClips" "$app/_CodeSignature"
+          find "$app" -name embedded.mobileprovision -delete
+          if codesign -d "$app/$executable" 2>/dev/null; then codesign --remove-signature "$app/$executable"; fi
+          plutil -replace CFBundleDisplayName -string "V Core" "$plist" || plutil -insert CFBundleDisplayName -string "V Core" "$plist"
+          for strings in "$app"/*.lproj/InfoPlist.strings; do
+            [[ -f "$strings" ]] || continue
+            if plutil -extract CFBundleDisplayName raw "$strings" >/dev/null 2>&1; then
+              plutil -replace CFBundleDisplayName -string "V Core" "$strings"
+            fi
+          done
+          plutil -lint "$plist"
+          chmod -R u+rwX,go+rX "$app"
+          /usr/bin/zip -qry V-Core.ipa Payload
+          /usr/bin/unzip -tq V-Core.ipa
+          out="$RUNNER_TEMP/v-out/V-Core-AES.zip"
+          "$ARCHIVER" a -tzip -mem=AES256 -mx=0 -p"$PASSWORD" "$out" V-Core.ipa >/dev/null
+          "$ARCHIVER" t -p"$PASSWORD" "$out" >/dev/null
+          python3 - "$out" <<'PY'
+          import sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert z.namelist()==['V-Core.ipa']
+              i=z.infolist()[0]
+              assert i.flag_bits & 1 and i.compress_type==99 and i.file_size>0
+          PY
+          shasum -a 256 V-Core.ipa >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload encrypted package only
+        if: ${{ !inputs.check_only }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: V-Core-arm64-${{ github.run_number }}
+          path: ${{ runner.temp }}/v-out/V-Core-AES.zip
+          retention-days: 2
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Save Bazel repository downloads
+        if: ${{ success() && !inputs.check_only && steps.deps.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/v-repos
+          key: vc-deps-2-${{ runner.arch }}-${{ steps.source.outputs.sha }}
+
+      - name: Clear temporary packaging files
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/v-config.json" "$RUNNER_TEMP/v-stage" "$RUNNER_TEMP/v-out"
