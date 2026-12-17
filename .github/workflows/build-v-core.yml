@@ -383,6 +383,56 @@ jobs:
           PY
           git diff --check -- build-system/Make
 
+      - name: Omit missing provisioning profile from unsigned IPA
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import ast, re, sys
+          root = Path("build-system/bazel-rules/rules_apple")
+          p = root / "apple/internal/partials/provisioning_profile.bzl"
+          source = p.read_text()
+          tree = ast.parse(source)
+          targets = []
+          for fn in tree.body:
+              if not isinstance(fn, ast.FunctionDef) or fn.name != "_provisioning_profile_partial_impl":
+                  continue
+              for stmt in ast.walk(fn):
+                  if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                      continue
+                  if not isinstance(stmt.value.func, ast.Name) or stmt.value.func.id != "fail":
+                      continue
+                  text = " ".join(n.value for n in ast.walk(stmt) if isinstance(n, ast.Constant) and isinstance(n.value,str))
+                  message = " ".join(text.split())
+                  guard = next((node for node in ast.walk(fn) if isinstance(node, ast.If) and stmt in node.body),None)
+                  missing = guard is not None and re.fullmatch(r"(?:not provisioning_profile|provisioning_profile (?:is|==) None)", ast.unparse(guard.test))
+                  if ("no provisioning_profile attribute was set" in message or
+                          (missing and "Building for device" in message and "attribute was set" in message)):
+                      targets.append(stmt)
+          if len(targets) != 1:
+              sys.exit("::error::Unrecognized rules_apple missing-profile check. Review "+str(p))
+          stmt = targets[0]
+          lines = source.splitlines(keepends=True)
+          indent = lines[stmt.lineno-1][:stmt.col_offset]
+          if not indent or indent.strip() or lines[stmt.end_lineno-1][stmt.end_col_offset:].split("#")[0].strip():
+              sys.exit("::error::Unexpected inline provisioning check")
+          # A profile-less app has no embedded.mobileprovision to contribute to the bundle.
+          lines[stmt.lineno-1:stmt.end_lineno] = [indent+"return struct(bundle_files = [])  # V-Core unsigned IPA\n"]
+          updated = "".join(lines)
+          ast.parse(updated)
+          p.write_text(updated)
+          print(f"Unsigned bundle: omit missing provisioning profile at {p}:{stmt.lineno}")
+          module = Path('MODULE.bazel').read_text()
+          if not re.search(r'local_path_override\(\s*module_name\s*=\s*"rules_apple"\s*,\s*path\s*=\s*"(?:\./)?build-system/bazel-rules/rules_apple/?"',module):
+              if not (root/'MODULE.bazel').is_file():
+                  sys.exit("::error::Local rules_apple module unavailable")
+              with Path('.bazelrc').open('a') as rc:
+                  print('build --override_module=rules_apple='+str(root.resolve()),file=rc)
+              print("Selected local patched rules_apple module")
+          PY
+          git -C build-system/bazel-rules/rules_apple diff --check
+
       - name: Restore dependency downloads only
         if: ${{ !inputs.check_only }}
         uses: actions/cache/restore@v6
