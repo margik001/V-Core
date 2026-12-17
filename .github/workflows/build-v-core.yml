@@ -42,7 +42,7 @@ jobs:
       GIT_TERMINAL_PROMPT: '0'
 
     steps:
-      - name: Confirm Mac is online (V-Core preflight 2)
+      - name: Confirm Mac is online (V-Core preflight 3)
         run: |
           echo "Runner online"
           sw_vers
@@ -857,12 +857,18 @@ jobs:
           def ios_binary(binary):
               if not binary.is_file() or binary.is_symlink() or binary.stat().st_size==0:
                   fail('missing or invalid executable '+binary.name)
-              run('xcrun','lipo','-verify_arch','arm64',binary)
+              # Apple lipo consumes every argument after -verify_arch as an architecture.
+              run('xcrun','lipo',binary,'-verify_arch','arm64')
+              print('arm64 verified for '+binary.name,flush=True)
+              diagnostics=[]
               for tool in (['vtool','-arch','arm64','-show-build'],['otool','-arch','arm64','-l']):
                   p=subprocess.run(['xcrun',*tool,str(binary)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
                   if p.returncode==0 and re.search(r'(?im)^[ \t]*platform[ \t]+(?:ios|2)[ \t]*$',p.stdout):
+                      print('iPhoneOS device platform verified by '+tool[0],flush=True)
                       return
-              fail('expected a physical iOS device binary in '+binary.name)
+                  fields=[s.strip() for s in p.stdout.splitlines() if s.strip().lower().startswith('platform ')]
+                  diagnostics.append(tool[0]+' '+(', '.join(fields) if fields else 'exit '+str(p.returncode)))
+              fail('expected a physical iOS device binary in '+binary.name+' ('+' / '.join(diagnostics)+')')
 
           def app_from_build(base):
               for suffix in ('ipa','app'):
