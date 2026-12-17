@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   iphone:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.repository == 'maysondl41/V-Core'
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.repository == 'margik001/V-Core'
     runs-on: ${{ inputs.machine }}
     timeout-minutes: 355
     defaults:
