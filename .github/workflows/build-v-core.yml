@@ -13,7 +13,7 @@ on:
           - macos-26
           - macos-15
       check_only:
-        description: "Проверить исходники и инструменты без сборки и без ключей"
+        description: "Только проверка инструментов и тестовой IPA без ключей Telegram"
         type: boolean
         default: false
       revision:
@@ -42,7 +42,7 @@ jobs:
       GIT_TERMINAL_PROMPT: '0'
 
     steps:
-      - name: Confirm Mac is online
+      - name: Confirm Mac is online (V-Core preflight 2)
         run: |
           echo "Runner online"
           sw_vers
@@ -143,6 +143,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo xcode-select -s "$DEVELOPER_DIR"
+          test "$(xcode-select -p)" = "$DEVELOPER_DIR" || { echo "::error::Failed to select Xcode"; exit 1; }
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           git init -q upstream
@@ -163,7 +164,7 @@ jobs:
           for flag in configurationPath codesigningInformationPath configuration buildNumber; do
             grep -q -- "--$flag" ../build-help.txt || { cat ../build-help.txt; exit 1; }
           done
-          if ! command -v 7zz >/dev/null && ! command -v 7z >/dev/null; then brew install sevenzip; fi
+          if ! command -v 7zz >/dev/null && ! command -v 7z >/dev/null; then retry brew install sevenzip; fi
           echo "ARCHIVER=$(command -v 7zz || command -v 7z)" >> "$GITHUB_ENV"
           df -h .
       - name: Verify architecture-specific Bazel before compilation
@@ -285,6 +286,7 @@ jobs:
               print('build --//Telegram:disableProvisioningProfiles=true',file=rc)
               print('build --features=disable_legacy_signing',file=rc)
               print('build --jobs=3',file=rc)
+              print('build --keep_going',file=rc)
               print('build --repository_cache='+os.environ['RUNNER_TEMP']+'/v-repos',file=rc)
           PY
           git diff --check
@@ -635,9 +637,368 @@ jobs:
           PY
           git diff --check -- submodules/Display/Source/WindowContent.swift
 
+      - name: Verify Metal shader and install Metal Toolchain if needed
+        working-directory: upstream
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/vc-metal.py" <<'PY'
+          from pathlib import Path
+          import os, re, subprocess, sys, tempfile, time
+
+          def error(message):
+              sys.exit('::error::Metal preflight failed. '+message)
+
+          def install(args):
+              print('Running xcodebuild', *args, flush=True)
+              try:
+                  proc = subprocess.run(['/usr/bin/xcodebuild', *args], timeout=300)
+              except subprocess.TimeoutExpired:
+                  print('::warning::Xcode did not finish in 5 minutes')
+                  return False
+              # Discard cached failed lookups when the component registration changes.
+              subprocess.run(['/usr/bin/xcrun','--kill-cache'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              if proc.returncode:
+                  print('::warning::Xcode component command exited with '+str(proc.returncode))
+              return proc.returncode == 0
+
+          def check():
+              # Match the environment of the failed rules_apple MetalCompile action.
+              shader = Path('submodules/PremiumUI/MetalResources/matrix.metal')
+              if not shader.is_file():
+                  error('The pinned Telegram matrix.metal source is missing.')
+              rc = Path('.bazelrc')
+              env = {'ZERO_AR_DATE':'1','APPLE_SDK_PLATFORM':'iPhoneOS'}
+              for line in rc.read_text().splitlines():
+                  m = re.fullmatch(r'build --action_env=(HOME|PATH|HOMEBREW_NO_AUTO_UPDATE)=(.*)',line)
+                  if m:
+                      env[m[1]] = m[2]
+              if not {'HOME','PATH'} <= env.keys():
+                  error('The Bazel action environment has not been configured.')
+              version = subprocess.check_output(['/usr/bin/xcodebuild','-version'],text=True)
+              match = re.search(r'Xcode ([0-9.]+)\s+Build version (\w+)',version)
+              if match:
+                  parts = (match[1].split('.')+['0','0'])[:3]
+                  env['XCODE_VERSION_OVERRIDE'] = '.'.join(parts+[match[2]])
+              env['APPLE_SDK_VERSION_OVERRIDE'] = subprocess.check_output(
+                  ['/usr/bin/xcrun','--sdk','iphoneos','--show-sdk-version'],text=True).strip()
+              print('Selected',version.strip(),'iPhoneOS',env['APPLE_SDK_VERSION_OVERRIDE'],flush=True)
+              with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as directory:
+                  root = Path(directory)
+                  air = root/'matrix.air'
+                  lib = root/'matrix.metallib'
+                  def probe(action_env):
+                      for target, command in (
+                          (air,['metal','-c','-target','air64-apple-ios15.0','-ffast-math','-o',str(air),str(shader)]),
+                          (lib,['metallib',str(air),'-o',str(lib)])):
+                          target.unlink(missing_ok=True)
+                          print('Checking',target.name,flush=True)
+                          p = subprocess.run(['/usr/bin/xcrun',*command],env=action_env,
+                                             stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=90)
+                          if p.returncode:
+                              print(p.stdout[-3000:],flush=True)
+                              msg=p.stdout.lower()
+                              if any(s in msg for s in ('metal toolchain','metaltoolchain','unable to find utility',
+                                                       'cannot execute tool','unable to locate','unable to find tool')):
+                                  return False
+                              error('See the '+target.name+' compiler diagnostic above.')
+                          if not target.is_file() or target.stat().st_size == 0:
+                              error('No output from '+command[0])
+                      return True
+
+                  def verify():
+                      if probe(env):
+                          return True
+                      # Xcode can keep component registrations under the runner user.
+                      user = os.environ.get('HOME','')
+                      if user != env['HOME'] and re.fullmatch(r'/Users/[A-Za-z0-9_.-]+',user):
+                          if probe(dict(env,HOME=user)):
+                              with rc.open('a') as f:
+                                  print('\nbuild --action_env=HOME='+user,file=f)
+                              print('Using the runner home verified by both Metal commands.')
+                              return True
+                      return False
+
+                  def retry():
+                      for delay in (0,5,15):
+                          if delay:
+                              time.sleep(delay)
+                          if verify():
+                              return True
+                      return False
+
+                  mode = 'already available'
+                  if not verify():
+                      mode = 'component download'
+                      install(['-downloadComponent','metalToolchain'])
+                      if not retry():
+                          mode = 'component export and import'
+                          output = root/'component'
+                          output.mkdir()
+                          if not install(['-downloadComponent','metalToolchain','-exportPath',str(output)]):
+                              error('Xcode could not export the Metal component. See the Apple download log above.')
+                          images = [p for p in output.rglob('*') if p.is_file() and p.suffix.lower()=='.dmg']
+                          if len(images)!=1:
+                              error('Xcode did not export a single component disk image.')
+                          install(['-importComponent','metalToolchain',str(images[0])])
+                          if not retry():
+                              error('The selected Xcode still cannot run Metal. Bazel was not started.')
+                  status = f'Metal verified ({mode}) · matrix.air {air.stat().st_size} B · matrix.metallib {lib.stat().st_size} B'
+                  print(status,flush=True)
+                  with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:
+                      print('\n'+status,file=summary)
+
+          check()
+          PY
+          python3 -u "$RUNNER_TEMP/vc-metal.py"
+
+      - name: Verify selected tools, runner capacity and patched Swift
+        working-directory: upstream
+        env:
+          MACHINE: ${{ inputs.machine }}
+        run: |
+          set -euo pipefail
+          printf 'Runner image %s · version %s · architecture %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$(uname -m)"
+          cpu=$(/usr/sbin/sysctl -n hw.ncpu)
+          ram=$(/usr/sbin/sysctl -n hw.memsize)
+          free_kb=$(df -Pk . | awk 'NR==2 {print $4}')
+          echo "Host CPU $cpu, RAM $((ram / 1073741824)) GiB, free $((free_kb / 1048576)) GiB"
+          if [[ "$MACHINE" == macos-26-intel && "$(uname -m)" != x86_64 ]]; then
+            echo "::error::Requested an Intel Mac but the runner architecture is different"
+            exit 1
+          fi
+          printf '\nRunner %s · %s · %s CPUs · %s GiB RAM · %s GiB free\n' "$MACHINE" "$(uname -m)" "$cpu" "$((ram / 1073741824))" "$((free_kb / 1048576))" >> "$GITHUB_STEP_SUMMARY"
+          if (( free_kb < 30 * 1048576 )); then
+            echo '::warning::Limited free disk space for a Telegram release build.'
+          fi
+          if (( ram < 10 * 1073741824 || cpu < 4 )); then
+            printf '\nbuild --jobs=2\n' >> .bazelrc
+          fi
+          # Check Apple tools used after the dependency builds, with the selected Xcode.
+          for tool in clang swiftc ld actool ibtool dsymutil strip lipo otool; do
+            xcrun --find "$tool"
+          done
+          for tool in codesign plutil ditto zip unzip; do command -v "$tool"; done
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          test -d "$sdk"
+          for source in submodules/TelegramUI/Sources/AppDelegate.swift submodules/DebugSettingsUI/Sources/DebugController.swift; do
+            if [[ -f "$source" ]] && ! git diff --quiet -- "$source"; then
+              xcrun --sdk iphoneos swiftc -frontend -parse -swift-version 5 -sdk "$sdk" -target arm64-apple-ios15.0 "$source"
+            fi
+          done
+          git diff --check
+          git -C build-system/bazel-rules/rules_apple diff --check
+
+      - name: Link an arm64 iPhone probe and test complete encrypted IPA packaging
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/vc-package.py" <<'PY'
+          # Shared runner-side IPA pipeline. Never log the password or 7-Zip argv.
+          import hashlib, os, plistlib, re, secrets, shutil, struct, subprocess, sys, tempfile, zipfile
+          from pathlib import Path
+
+          def fail(reason):
+              sys.exit('::error::IPA: '+reason)
+
+          def run(*cmd, **kw):
+              return subprocess.run(list(map(str,cmd)),check=True,**kw)
+
+          def capture(*cmd):
+              return run(*cmd,stdout=subprocess.PIPE,text=True).stdout.strip()
+
+          def digest(path):
+              h = hashlib.sha256()
+              with path.open('rb') as f:
+                  for chunk in iter(lambda: f.read(1048576), b''):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def note(message):
+              print(message,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                  print('\n'+message,file=f)
+
+          def verify_encryption(path,size):
+              with zipfile.ZipFile(path) as z:
+                  if z.namelist()!=['V-Core.ipa']:
+                      fail('unexpected contents of the outer archive')
+                  info=z.infolist()[0]
+                  if not (info.flag_bits & 1 and info.compress_type==99 and info.file_size==size and size>0):
+                      fail('missing ZIP AES marker or wrong size')
+                  extra=info.extra
+                  while len(extra)>=4:
+                      tag,n=struct.unpack_from('<HH',extra)
+                      value=extra[4:4+n]
+                      if tag==0x9901 and len(value)==7 and value[2:5]==b'AE\x03':
+                          return
+                      extra=extra[n+4:]
+              fail('AES-256 encryption was not confirmed')
+
+          def encrypt(ipa,out,archiver,password):
+              out.unlink(missing_ok=True)
+              # A failed command must not expose a password via CalledProcessError.
+              def invoke(what,*args):
+                  try:
+                      r=subprocess.run([archiver,what,'-p'+password,*args],cwd=ipa.parent,
+                                       stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                       timeout=600)
+                  except (OSError,subprocess.TimeoutExpired):
+                      return False
+                  return r.returncode==0
+              if not invoke('a','-tzip','-mem=AES256','-mx=0',str(out),ipa.name):
+                  return False
+              if not invoke('t',str(out)):
+                  return False
+              verify_encryption(out,ipa.stat().st_size)
+              return True
+
+          def ios_binary(binary):
+              if not binary.is_file() or binary.is_symlink() or binary.stat().st_size==0:
+                  fail('missing or invalid executable '+binary.name)
+              run('xcrun','lipo','-verify_arch','arm64',binary)
+              for tool in (['vtool','-arch','arm64','-show-build'],['otool','-arch','arm64','-l']):
+                  p=subprocess.run(['xcrun',*tool,str(binary)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+                  if p.returncode==0 and re.search(r'(?im)^[ \t]*platform[ \t]+(?:ios|2)[ \t]*$',p.stdout):
+                      return
+              fail('expected a physical iOS device binary in '+binary.name)
+
+          def app_from_build(base):
+              for suffix in ('ipa','app'):
+                  name='Telegram.'+suffix
+                  expected=base/'bazel-bin/Telegram'/name
+                  if expected.exists():
+                      return expected
+                  # The workspace is a fresh single-build checkout. Never use an archive-root cache.
+                  paths={p.resolve() for p in (base/'bazel-out').glob('*/bin/Telegram/'+name)
+                         if 'sim_' not in str(p) and 'simulator' not in str(p)}
+                  if len(paths)==1:
+                      return paths.pop()
+                  if len(paths)>1:
+                      fail('ambiguous '+name+' output paths')
+              fail('Bazel completed but produced no Telegram.ipa or Telegram.app')
+
+          def make_probe(root):
+              sdk=capture('xcrun','--sdk','iphoneos','--show-sdk-path')
+              src=root/'main.swift'
+              src.write_text('import UIKit\nprint(NSStringFromClass(UIView.self))\n')
+              app=root/'fixture/Payload/Telegram.app'
+              app.mkdir(parents=True)
+              info=dict(CFBundleIdentifier=os.environ['BUNDLE_ID'],CFBundleExecutable='Probe',
+                        CFBundlePackageType='APPL',CFBundleVersion='1',CFBundleDisplayName='Test')
+              (app/'Info.plist').write_bytes(plistlib.dumps(info,fmt=plistlib.FMT_BINARY))
+              (app/'en.lproj').mkdir()
+              (app/'en.lproj/InfoPlist.strings').write_bytes(plistlib.dumps(dict(CFBundleDisplayName='Test')))
+              (app/'PlugIns').mkdir()
+              (app/'embedded.mobileprovision').touch()
+              run('xcrun','--sdk','iphoneos','swiftc','-swift-version','5','-sdk',sdk,
+                  '-target','arm64-apple-ios15.0','-Osize','-emit-executable',src,'-o',app/'Probe')
+              result=root/'Telegram.ipa'
+              run('/usr/bin/zip','-qry',result,'Payload',cwd=root/'fixture')
+              return result
+
+          def repack(source,root):
+              stage=root/'stage'
+              stage.mkdir()
+              if source.suffix=='.ipa' and source.is_file() and source.stat().st_size:
+                  run('/usr/bin/ditto','-x','-k',source,stage)
+              elif source.suffix=='.app' and source.is_dir():
+                  (stage/'Payload').mkdir()
+                  run('/usr/bin/ditto',source,stage/'Payload/Telegram.app')
+              else:
+                  fail('invalid or empty '+source.name)
+              apps=list((stage/'Payload').glob('*.app'))
+              if len(apps)!=1 or not apps[0].is_dir() or apps[0].is_symlink():
+                  fail('expected one top-level application')
+              app=apps[0]
+              for path in app.rglob('*'):
+                  if path.is_symlink() and not path.resolve().is_relative_to(app):
+                      fail('link outside app '+path.name)
+              run('/bin/chmod','-R','u+rwX',app)
+              plist=app/'Info.plist'
+              info=plistlib.loads(plist.read_bytes())
+              if info.get('CFBundleIdentifier')!=os.environ['BUNDLE_ID']:
+                  fail('bundle identifier mismatch')
+              exe=info.get('CFBundleExecutable','')
+              if not exe or Path(exe).name!=exe or exe in ('.','..'):
+                  fail('invalid CFBundleExecutable')
+              binary=app/exe
+              ios_binary(binary)
+              if subprocess.run(['codesign','-d',str(binary)],capture_output=True).returncode==0:
+                  run('codesign','--remove-signature',binary)
+              for part in ('PlugIns','Watch','AppClips','_CodeSignature'):
+                  sub=app/part
+                  if sub.is_symlink():
+                      sub.unlink()
+                  elif sub.exists():
+                      shutil.rmtree(sub)
+              for p in app.rglob('embedded.mobileprovision'):
+                  p.unlink()
+              info['CFBundleDisplayName']='V Core'
+              plist.write_bytes(plistlib.dumps(info,fmt=plistlib.FMT_BINARY,sort_keys=False))
+              run('plutil','-lint',plist)
+              for path in app.glob('*.lproj/InfoPlist.strings'):
+                  if subprocess.run(['plutil','-extract','CFBundleDisplayName','raw',str(path)],capture_output=True).returncode==0:
+                      run('plutil','-replace','CFBundleDisplayName','-string','V Core',path)
+              binary.chmod(0o755)
+              run('/bin/chmod','-R','u+rwX,go+rX',app)
+              ipa=root/'V-Core.ipa'
+              run('/usr/bin/zip','-qry',ipa,'Payload',cwd=stage)
+              run('/usr/bin/unzip','-tq',ipa,stdout=subprocess.DEVNULL)
+              with zipfile.ZipFile(ipa) as z:
+                  prefix='Payload/'+app.name+'/'
+                  if not (z.getinfo(prefix+exe).external_attr>>16)&0o111:
+                      fail('main executable lost its executable bit')
+                  if plistlib.loads(z.read(prefix+'Info.plist'))['CFBundleIdentifier']!=os.environ['BUNDLE_ID']:
+                      fail('unexpected bundle identifier in final IPA')
+                  if any(Path(n).name=='embedded.mobileprovision' or n.startswith(tuple(prefix+x+'/' for x in ('PlugIns','Watch','AppClips','_CodeSignature'))) for n in z.namelist()):
+                      fail('unexpected signing metadata or extension')
+              return ipa
+
+          def main():
+              os.umask(0o077)
+              temp=Path(os.environ['RUNNER_TEMP']).resolve()
+              probe=sys.argv[1]=='probe'
+              password=secrets.token_urlsafe(27) if probe else os.environ.pop('PASSWORD')
+              if not re.fullmatch(r'[!-~]{16,128}',password):
+                  fail('password missing or invalid')
+              with tempfile.TemporaryDirectory(prefix='vc-ipa-',dir=temp) as work:
+                  root=Path(work)
+                  source=make_probe(root) if probe else app_from_build(Path.cwd()/'upstream')
+                  print('Checking',source.name,flush=True)
+                  ipa=repack(source,root)
+                  out=root/'V-Core-AES.zip'
+                  candidates=[os.environ['ARCHIVER'],shutil.which('7zz'),shutil.which('7z')]
+                  used=set()
+                  for candidate in candidates:
+                      if not candidate or candidate in used:
+                          continue
+                      used.add(candidate)
+                      if encrypt(ipa,out,candidate,password):
+                          break
+                  else:
+                      fail('7-Zip could not create and test the AES archive')
+                  if probe:
+                      with open(os.environ['GITHUB_ENV'],'a') as f:
+                          print('ARCHIVER='+candidate,file=f)
+                      note('Packaging probe passed · Swift UIKit arm64 · iPhoneOS · IPA · AES-256')
+                  else:
+                      dest=temp/'v-out'
+                      dest.mkdir(mode=0o700,exist_ok=True)
+                      out.replace(dest/out.name)
+                      note('V-Core.ipa · '+str(ipa.stat().st_size)+' bytes · SHA-256 `'+digest(ipa)+'`')
+                      note('V-Core-AES.zip · SHA-256 `'+digest(dest/out.name)+'`')
+
+          if __name__=='__main__':
+              main()
+          PY
+          python3 -u "$RUNNER_TEMP/vc-package.py" probe
+
       - name: Restore dependency downloads only
         if: ${{ !inputs.check_only }}
-        uses: actions/cache/restore@v6
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: deps
         with:
           path: ${{ runner.temp }}/v-repos
@@ -655,7 +1016,9 @@ jobs:
           set -euo pipefail
           umask 077
           config="$RUNNER_TEMP/v-config.json"
-          trap 'rm -f "$config"' EXIT
+          log="$RUNNER_TEMP/vc-compile.log"
+          category="$RUNNER_TEMP/vc-category"
+          trap 'rm -f "$config" "$log" "$category"' EXIT
           python3 - "$config" <<'PY'
           import json, os, sys
           with open('../template.json') as f: data=json.load(f)
@@ -668,118 +1031,93 @@ jobs:
           for option in disableExtensions disableProvisioningProfiles; do
             if grep -Fq -- "[--$option]" ../build-help.txt; then args+=("--$option"); fi
           done
-          df -h .
-          log="$RUNNER_TEMP/vc-compile.log"
-          trap 'rm -f "$config" "$log"' EXIT
+          # Use Bazel's local output tree. No remote action cache or upload of compiled objects.
           if ! grep -Fq '[--cacheDir' ../make-help.txt && ! grep -Fq '[--cacheHost' ../make-help.txt; then
             args=(--cacheDir="$RUNNER_TEMP/v-disk" "${args[@]}")
           fi
-          if python3 -u build-system/Make/Make.py "${args[@]}" 2>&1 | tee "$log"; then
-            echo "Bazel compilation completed"
-          else
-            code=$?
+          for attempt in 1 2; do
+            df -h .
+            echo "V-Core Bazel attempt $attempt"
+            if python3 -u build-system/Make/Make.py "${args[@]}" 2>&1 | tee "$log"; then
+              echo "Bazel compilation completed"
+              break
+            else
+              code=$?
+            fi
             df -h . || true
-            python3 - "$log" "$config" <<'PY' || true
-          import os, re, sys
+            python3 - "$log" "$config" > "$category" <<'PY' || exit "$code"
           from pathlib import Path
-          log=Path(sys.argv[1])
-          # Repeat a bounded, redacted excerpt in the existing job log. No raw log artifacts.
-          with open(sys.argv[2]) as f:
-              import json
-              conf=json.load(f)
+          import json,re,sys
+          conf=json.loads(Path(sys.argv[2]).read_text())
           secrets=[str(conf[k]) for k in ('api_id','api_hash')]
-          rule=re.compile(r'(^ERROR:|fatal error:|: error:|^ld: (?!warning:)|^clang: error:|^CMake Error|^error(\[E\d+\])?:|bad cpu type in executable|no space left on device|killed: 9|out of memory|^.*Exception: )',re.I)
+          signatures={
+              'disk':r'no space left on device|disk quota exceeded',
+              'source':r'\.(?:swift|metal|cc|cpp|h|m|mm|c|rs):\d+(?::\d+)?: (?:fatal )?error:|undefined symbols for architecture|^error\[E\d+\]:|^ld: (?:symbol|library|framework) not found',
+              'metal':r'missing Metal Toolchain|unable to find utility "(?:metal|metallib)"',
+              'memory':r'out of memory|outofmemoryerror|killed: 9|signal 9: killed|killed by signal 9|signal 9 \(killed\)|memory limit exceeded',
+              'network':r'connection reset by peer|temporary failure in name resolution|could not resolve host|connection timed out|sockettimeoutexception|read timed out|(?:HTTP(?:/[.\d]+)?(?: response code:| error)?|status code[: ]+) *(?:408|429|500|502|503|504)\b|curl: \((?:6|7|28|52|56)\)'
+          }
+          signatures={k:re.compile(v,re.I) for k,v in signatures.items()}
+          rule=re.compile(r'^(?:ERROR:|fatal error:|ld: (?!warning:)|clang: error:|CMake Error|error(?:\[E\d+\])?:|undefined symbols for architecture)|: (?:fatal )?error:|bad cpu type in executable|^\S*Exception: ',re.I)
           seen=set()
-          hits=[]
-          with log.open(errors='replace') as f:
+          found=set()
+          n=0
+          with open(sys.argv[1],errors='replace') as f:
               for row in f:
                   line=re.sub(r'\x1b\[[0-9;]*[a-zA-Z]','',row).strip()
-                  if 'HOME must be set to run brew' in line or not rule.search(line): continue
+                  if 'HOME must be set to run brew' in line or line.startswith(('WARNING:', 'INFO:','+ ','++ ')): continue
+                  categories=[k for k,pat in signatures.items() if pat.search(line)]
+                  found.update(categories)
+                  if not categories and not rule.search(line): continue
                   for secret in secrets:
                       if secret: line=line.replace(secret,'***')
-                  if line in seen: continue
-                  seen.add(line)
-                  hits.append(line[:650])
-                  if len(hits)>=12: break
-          if hits:
-              print('---- First Bazel / compiler errors ----')
-              for line in hits: print('V-Core | '+line)
-          else:
-              print('No recognized error line. Inspect the output before the Python traceback.')
+                  # Keep distinct locations rather than 30 instances of one Swift diagnostic.
+                  loc=re.sub(r':\d+(?::\d+)?: .*','',line)[:220]
+                  if loc in seen: continue
+                  seen.add(loc)
+                  if n<30:
+                      print('V-Core | '+line[:600],file=sys.stderr)
+                      n+=1
+          if not seen:
+              print('No recognized diagnostic. See the first failing command above.',file=sys.stderr)
+          print(next((k for k in signatures if k in found),'unknown'))
           PY
-            exit "$code"
-          fi
+            read -r reason < "$category" || exit "$code"
+            echo "Bazel status $code, category $reason"
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              printf '\nBazel attempt %s · exit %s · %s\n' "$attempt" "$code" "$reason" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if [[ "$attempt" != 1 ]]; then exit "$code"; fi
+            case "$reason" in
+              network) sleep 12 ;;
+              memory) printf '\nbuild --jobs=2\nbuild --worker_max_instances=1\n' >> .bazelrc ;;
+              metal) python3 -u "$RUNNER_TEMP/vc-metal.py" ;;
+              *) exit "$code" ;;
+            esac
+            echo '::warning::Retrying once on the same Mac with existing Bazel outputs.'
+          done
 
-      - name: Inspect arm64 app and encrypt IPA
+      - name: Validate physical iPhone app and encrypt final IPA
         if: ${{ !inputs.check_only }}
         env:
           PASSWORD: ${{ secrets.V_IPA_PASSWORD }}
         run: |
           set -euo pipefail
-          umask 077
-          stage="$RUNNER_TEMP/v-stage"
-          mkdir -p "$stage" "$RUNNER_TEMP/v-out"
-          cd upstream
-          result="bazel-bin/Telegram/Telegram.ipa"
-          if [[ -s "$result" ]]; then
-            ditto -x -k "$result" "$stage"
-          elif [[ -d bazel-bin/Telegram/Telegram.app ]]; then
-            mkdir -p "$stage/Payload"
-            ditto bazel-bin/Telegram/Telegram.app "$stage/Payload/Telegram.app"
-          else
-            echo "::error::Telegram.ipa not found in bazel-bin/Telegram"
-            find -L bazel-bin/Telegram -maxdepth 4 \( -name '*.ipa' -o -name '*.app' \) -print
-            exit 1
-          fi
-          cd "$stage"
-          apps=(Payload/*.app)
-          test "${#apps[@]}" = 1
-          app="${apps[0]}"
-          test -d "$app"
-          plist="$app/Info.plist"
-          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = "$BUNDLE_ID"
-          executable=$(plutil -extract CFBundleExecutable raw "$plist")
-          xcrun lipo -verify_arch arm64 "$app/$executable"
-          xcrun vtool -show-build "$app/$executable" | grep -E 'platform[[:space:]]+IOS[[:space:]]*$'
-          rm -rf "$app/PlugIns" "$app/Watch" "$app/AppClips" "$app/_CodeSignature"
-          find "$app" -name embedded.mobileprovision -delete
-          if codesign -d "$app/$executable" 2>/dev/null; then codesign --remove-signature "$app/$executable"; fi
-          plutil -replace CFBundleDisplayName -string "V Core" "$plist" || plutil -insert CFBundleDisplayName -string "V Core" "$plist"
-          for strings in "$app"/*.lproj/InfoPlist.strings; do
-            [[ -f "$strings" ]] || continue
-            if plutil -extract CFBundleDisplayName raw "$strings" >/dev/null 2>&1; then
-              plutil -replace CFBundleDisplayName -string "V Core" "$strings"
-            fi
-          done
-          plutil -lint "$plist"
-          chmod -R u+rwX,go+rX "$app"
-          /usr/bin/zip -qry V-Core.ipa Payload
-          /usr/bin/unzip -tq V-Core.ipa
-          out="$RUNNER_TEMP/v-out/V-Core-AES.zip"
-          "$ARCHIVER" a -tzip -mem=AES256 -mx=0 -p"$PASSWORD" "$out" V-Core.ipa >/dev/null
-          "$ARCHIVER" t -p"$PASSWORD" "$out" >/dev/null
-          python3 - "$out" <<'PY'
-          import sys,zipfile
-          with zipfile.ZipFile(sys.argv[1]) as z:
-              assert z.namelist()==['V-Core.ipa']
-              i=z.infolist()[0]
-              assert i.flag_bits & 1 and i.compress_type==99 and i.file_size>0
-          PY
-          shasum -a 256 V-Core.ipa >> "$GITHUB_STEP_SUMMARY"
+          python3 -u "$RUNNER_TEMP/vc-package.py" release
 
       - name: Upload encrypted package only
         if: ${{ !inputs.check_only }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: V-Core-arm64-${{ github.run_number }}
+          name: V-Core-arm64-${{ github.run_number }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/v-out/V-Core-AES.zip
           retention-days: 2
           if-no-files-found: error
           compression-level: 0
 
       - name: Save Bazel repository downloads
-        if: ${{ success() && !inputs.check_only && steps.deps.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
+        if: ${{ !cancelled() && !inputs.check_only && steps.deps.outcome == 'success' && steps.deps.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/v-repos
@@ -788,4 +1126,5 @@ jobs:
       - name: Clear temporary packaging files
         if: always()
         run: |
-          rm -rf "$RUNNER_TEMP/v-config.json" "$RUNNER_TEMP/v-stage" "$RUNNER_TEMP/v-out"
+          rm -f "$RUNNER_TEMP/v-config.json" "$RUNNER_TEMP/vc-category" "$RUNNER_TEMP/vc-compile.log" "$RUNNER_TEMP/vc-metal.py" "$RUNNER_TEMP/vc-package.py"
+          rm -rf "$RUNNER_TEMP"/vc-ipa-* "$RUNNER_TEMP/v-out"
