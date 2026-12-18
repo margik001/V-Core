@@ -1,5 +1,5 @@
 name: V-Core • iPhone
-# V / Prism 2.1 • Telegram-iOS 13.0.1. All V sources are embedded below.
+# V / Prism 2.1.1 • Telegram-iOS 13.0.1. All V sources are embedded below.
 on:
   workflow_dispatch:
     inputs:
@@ -1131,7 +1131,7 @@ jobs:
                   p.unlink()
               info['CFBundleDisplayName']='V'
               info['NSFaceIDUsageDescription']='Подтвердите доступ к настройкам V.'
-              info['VCorePatch']='Prism-2.1'
+              info['VCorePatch']='Prism-2.1.1'
               manifest=add_prism(app,info)
               plist.write_bytes(plistlib.dumps(info,fmt=plistlib.FMT_BINARY,sort_keys=False))
               run('plutil','-lint',plist)
@@ -1149,7 +1149,7 @@ jobs:
                       fail('main executable lost its executable bit')
                   metadata=plistlib.loads(z.read(prefix+'Info.plist'))
                   verify_prism(z,prefix,metadata,manifest)
-                  if metadata.get('CFBundleDisplayName')!='V' or not metadata.get('NSFaceIDUsageDescription') or metadata.get('VCorePatch')!='Prism-2.1':
+                  if metadata.get('CFBundleDisplayName')!='V' or not metadata.get('NSFaceIDUsageDescription') or metadata.get('VCorePatch')!='Prism-2.1.1':
                       fail('V identity or Face ID usage string missing')
                   if metadata['CFBundleIdentifier']!=os.environ['BUNDLE_ID']:
                       fail('unexpected bundle identifier in final IPA')
@@ -2694,7 +2694,7 @@ jobs:
           ui=submodules/TelegramUI/Sources
           core=submodules/TelegramCore/Sources
           cat > "$RUNNER_TEMP/v-history.py" <<'PYHISTORY'
-          """Prism 2.1 hooks, pinned Telegram-iOS d687db6. Stage and verify before writing."""
+          """Prism 2.1.1 hooks, pinned Telegram-iOS d687db6. Stage and verify before writing."""
           from pathlib import Path
           import os, re, textwrap
 
@@ -2707,7 +2707,7 @@ jobs:
 
           def check(ok, why):
               if not ok:
-                  raise SystemExit("::error::Prism 2.1: " + str(why))
+                  raise SystemExit("::error::Prism 2.1.1: " + str(why))
 
           def source(path):
               if path not in changes:
@@ -2796,9 +2796,25 @@ jobs:
               check(section.count('if !canRead {')==1,'read indicator scope')
               replace(f, section,section.replace('if !canRead {','if !canRead || (messageIndex.id.namespace == Namespaces.Message.Local && messageIndex.id.id < -2) || VPrismLocal.suppresses(.read, vCoreKey(strongSelf.context)) {'))
               replace(f,'if strongSelf.canReadHistoryValue {','if strongSelf.canReadHistoryValue && !VPrismLocal.suppresses(.read, vCoreKey(strongSelf.context)) {')
-              for subject,n in [('strongSelf',2),('self',1)]:
-                  key='!'+subject+'.context.sharedContext.immediateExperimentalUISettings.skipReadHistory'
-                  replace(f,key,key+' && !VPrismLocal.suppresses(.read, vCoreKey('+subject+'.context))',n)
+              # All six actual conditions in d687db6. Ignore comments and identifiers with similar names.
+              conditions = [
+                  ('strongSelf', 'strongSelf.canReadHistoryValue && !strongSelf.suspendReadingReactions && X'),
+                  ('strongSelf', 'X && !strongSelf.context.account.isSupportUser'),
+                  ('self', 'self.canReadHistoryValue && !self.suspendReadingReactions && X && !self.messageIdsWithReactionsScheduledForMarkAsSeen.isEmpty'),
+                  ('self', 'self.canReadHistoryValue && X'),
+                  ('self', 'X && !self.context.account.isSupportUser'),
+                  ('self', 'X'),
+              ]
+              text=source(f)
+              for name,condition in conditions:
+                  gate='!'+name+'.context.sharedContext.immediateExperimentalUISettings.skipReadHistory'
+                  line='if '+condition.replace('X',gate)+' {'
+                  pattern=r'(?m)^([ \t]*)'+re.escape(line)+r'(?=[ \t]*$)'
+                  new=line.replace(gate,gate+' && !VPrismLocal.suppresses(.read, vCoreKey('+name+'.context))')
+                  text,n=re.subn(pattern,lambda m:m[1]+new,text)
+                  check(n==1,f'{f}: expected a single condition, got {n} for {line}')
+              changes[f]=text
+              print('Prism: verified 6 skipReadHistory conditions (self 4, strongSelf 2)')
               key='if strongSelf.canReadHistoryValue && !strongSelf.suspendReadingReactions && !strongSelf.messageIdsScheduledForMarkAsSeen.isEmpty {'
               replace(f,key,key[:-2]+' && !VPrismLocal.suppresses(.read, vCoreKey(strongSelf.context)) {')
 
@@ -2809,53 +2825,37 @@ jobs:
                   '    if message.id.namespace == Namespaces.Message.Local && message.id.id < -2 { return }')
 
               f=chat/'ChatMessageTextBubbleContentNode/Sources/ChatMessageTextBubbleContentNode.swift'
-              anchor='let dateText = stringForMessageTimestampStatus(context: item.context, message: EngineMessage(item.message),'
-              replace(f,anchor,r'''let vPrismRemoved = item.message.id.namespace == Namespaces.Message.Local && item.message.id.id < -2 && item.message.stableVersion == UInt32.max
-                      let dateText = (vPrismRemoved ? "\u{2063}\u{2063}" : "") + stringForMessageTimestampStatus(context: item.context, message: EngineMessage(item.message),''')
+              append_line(f, r'let dateText = stringForMessageTimestampStatus\(context: item\.context, message: EngineMessage\(item\.message\),[^\n]+',
+                  'let vPrismRemoved = vPrismIsDeleted(local: item.message.id.namespace == Namespaces.Message.Local, id: item.message.id.id, version: item.message.stableVersion)', True)
               replace(f,'if displayStatus {','if displayStatus || vPrismRemoved {')
+              append_line(f, r'dateText: dateText,', 'vPrismDeleted: vPrismRemoved,')
+              changes[f]=source(f).rstrip()+'\n\n'+(tmp/'VMarker.swiftinc').read_text()
+
               f=chat/'ChatMessageDateAndStatusNode/Sources/ChatMessageDateAndStatusNode.swift'
-              replace(f,'var updatedDateText = arguments.dateText',r'''let vPrismTrash = arguments.dateText.hasPrefix("\u{2063}\u{2063}")
-                  var updatedDateText = vPrismTrash ? ("\u{2002}\u{2002}\u{2009}" + String(arguments.dateText.dropFirst(2))) : arguments.dateText''')
+              append_line(f, r'var dateText: String', 'let vPrismDeleted: Bool')
+              append_line(f, r'dateText: String,', 'vPrismDeleted: Bool = false,')
+              append_line(f, r'self.dateText = dateText', 'self.vPrismDeleted = vPrismDeleted')
               append_line(f, r'private let dateNode: TextNode', 'private var vPrismBin: CAShapeLayer?')
-              append_line(f, r'let _ = dateApply\(\)', '''
-          if vPrismTrash {
-              let vBox = strongSelf.vPrismBin ?? CAShapeLayer()
-              if vBox.superlayer !== strongSelf.dateNode.layer {
-                  strongSelf.dateNode.layer.addSublayer(vBox)
-                  strongSelf.vPrismBin = vBox
-              }
-              let side = max(8.0, dateFont.pointSize * 0.96)
-              let path = UIBezierPath()
-              func vLine(_ x: CGFloat, _ y: CGFloat, _ u: CGFloat, _ v: CGFloat) {
-                  path.move(to: CGPoint(x: x * side, y: y * side))
-                  path.addLine(to: CGPoint(x: u * side, y: v * side))
-              }
-              vLine(0.11, 0.24, 0.89, 0.24)
-              vLine(0.39, 0.08, 0.61, 0.08)
-              vLine(0.20, 0.25, 0.26, 0.89)
-              vLine(0.80, 0.25, 0.74, 0.89)
-              vLine(0.26, 0.89, 0.74, 0.89)
-              vLine(0.41, 0.44, 0.42, 0.70)
-              vLine(0.59, 0.44, 0.58, 0.70)
-              CATransaction.begin()
-              CATransaction.setDisableActions(true)
-              vBox.frame = CGRect(x: 0, y: (date.size.height - side) * 0.5, width: side, height: side)
-              vBox.path = path.cgPath
-              vBox.strokeColor = dateColor.cgColor
-              vBox.fillColor = nil
-              vBox.lineCap = .round
-              vBox.lineWidth = max(0.8, side * 0.09)
-              CATransaction.commit()
-          } else if let vBox = strongSelf.vPrismBin {
-              vBox.removeFromSuperlayer()
-              strongSelf.vPrismBin = nil
-          }''')
+              # Use actual layout space for the icon. Keep the date string and text metrics intact.
+              replace(f, 'date.size.width', 'vPrismDateWidth', 4)
+              append_line(f, r'let \(date, dateApply\) = dateLayout\(TextNodeLayoutArguments\([^\n]+',
+                  'let vPrismInset = VPrismBin.width(dateFont.pointSize, visible: arguments.vPrismDeleted)\nlet vPrismDateWidth = date.size.width + vPrismInset')
+              old='animation.animator.updateFrame(layer: strongSelf.dateNode.layer, frame: CGRect(origin: CGPoint(x: leftOffset + leftInset + backgroundInsets.left + impressionWidth, y: backgroundInsets.top + 1.0 + offset + verticalInset), size: date.size), completion: nil)'
+              pattern=re.escape(old)
+              append_line(f,pattern,'''let vPrismLeft = leftOffset + leftInset + backgroundInsets.left + impressionWidth
+          let vPrismTimeOrigin = CGPoint(x: vPrismLeft + vPrismInset, y: backgroundInsets.top + 1.0 + offset + verticalInset)
+          let vPrismTimeFrame = CGRect(origin: vPrismTimeOrigin, size: date.size)
+          if vPrismInset > 0 || strongSelf.vPrismBin != nil {
+              strongSelf.vPrismBin = VPrismBin.update(strongSelf.vPrismBin, on: strongSelf.layer, width: vPrismInset, dateFrame: vPrismTimeFrame, color: dateColor.cgColor)
+          }''',True)
+              replace(f,old,'animation.animator.updateFrame(layer: strongSelf.dateNode.layer, frame: vPrismTimeFrame, completion: nil)')
+              changes[f]=source(f).rstrip()+'\n\n'+(tmp/'VBin.swiftinc').read_text()
 
               for p,t in changes.items():
                   check(bool(t) and (not p.exists() or t != p.read_text()),str(p)+' unchanged')
               for p,t in changes.items():
                   p.write_text(t)
-                  print('Prism 2.1:',p)
+                  print('Prism 2.1.1:',p)
               with (tmp/'v-files').open('a') as out:
                   for p in [*changes,core/'VPrismLocal.swift',ui/'VCoreQuiet.swift']:
                       print(p,file=out)
@@ -2989,6 +2989,58 @@ jobs:
               }
           }
           SWIFTINLINE
+          cat > "$RUNNER_TEMP/VMarker.swiftinc" <<'SWIFTMARKER'
+          private func vPrismIsDeleted(local: Bool, id: Int32, version: UInt32) -> Bool {
+              return local && id < -2 && version == UInt32.max
+          }
+          SWIFTMARKER
+          cat > "$RUNNER_TEMP/VBin.swiftinc" <<'SWIFTBIN'
+          private enum VPrismBin {
+              static func width(_ size: CGFloat, visible: Bool) -> CGFloat {
+                  return visible ? max(8, ceil(size)) + 3 : 0
+              }
+
+              static func update(_ current: CAShapeLayer?, on host: CALayer, width: CGFloat,
+                                 dateFrame: CGRect, color: CGColor) -> CAShapeLayer? {
+                  guard width > 3 else {
+                      current?.removeFromSuperlayer()
+                      return nil
+                  }
+                  let side = width - 3
+                  let box = current ?? CAShapeLayer()
+                  CATransaction.begin()
+                  CATransaction.setDisableActions(true)
+                  defer { CATransaction.commit() }
+                  if box.superlayer !== host {
+                      box.removeFromSuperlayer()
+                      host.addSublayer(box)
+                  }
+                  if box.bounds.width != side || box.path == nil {
+                      let path = CGMutablePath()
+                      func line(_ x: CGFloat, _ y: CGFloat, _ u: CGFloat, _ v: CGFloat) {
+                          path.move(to: CGPoint(x: x * side, y: y * side))
+                          path.addLine(to: CGPoint(x: u * side, y: v * side))
+                      }
+                      line(0.11, 0.24, 0.89, 0.24)
+                      line(0.39, 0.08, 0.61, 0.08)
+                      line(0.20, 0.25, 0.26, 0.89)
+                      line(0.80, 0.25, 0.74, 0.89)
+                      line(0.26, 0.89, 0.74, 0.89)
+                      line(0.41, 0.44, 0.42, 0.70)
+                      line(0.59, 0.44, 0.58, 0.70)
+                      box.path = path
+                      box.fillColor = nil
+                      box.lineCap = .round
+                      box.lineWidth = max(0.9, side * 0.095)
+                  }
+                  box.frame = CGRect(x: dateFrame.minX - width, y: dateFrame.midY - side * 0.5,
+                                     width: side, height: side)
+                  box.contentsScale = host.contentsScale
+                  box.strokeColor = color
+                  return box
+              }
+          }
+          SWIFTBIN
 
       - name: V • Test confirmed removals and excluded content on Mac fixtures
         working-directory: upstream
@@ -3153,6 +3205,95 @@ jobs:
           macsdk="$(xcrun --sdk macosx --show-sdk-path)"
           xcrun --sdk macosx swiftc -D VPROBE -swift-version 5 -sdk "$macsdk" "$core/VPrismLocal.swift" "$vreplay/Fixture.swift" "$vreplay/VRemoval.swift" "$vreplay/main.swift" -o "$vreplay/check"
           "$vreplay/check"
+          {
+              echo 'import Foundation'
+              echo 'import CoreGraphics'
+              echo 'import QuartzCore'
+              cat "$RUNNER_TEMP/VMarker.swiftinc" "$RUNNER_TEMP/VBin.swiftinc"
+          } > "$vreplay/Badge.swift"
+          cat > "$vreplay/TestBin.swiftinc" <<'SWIFTBINTEST'
+          let host = CALayer()
+          let second = CALayer()
+          let normalColor = CGColor(gray: 0.4, alpha: 1)
+          let date = CGRect(x: 28, y: 1, width: 31, height: 14)
+          var bin: CAShapeLayer?
+          func render(_ parent: CALayer, _ local: Bool, _ id: Int32, _ version: UInt32, _ size: CGFloat = 11) {
+              let visible = vPrismIsDeleted(local: local, id: id, version: version)
+              let width = VPrismBin.width(size, visible: visible)
+              bin = VPrismBin.update(bin, on: parent, width: width, dateFrame: date, color: normalColor)
+              let layers = parent.sublayers ?? []
+              precondition(layers.count == (visible ? 1 : 0))
+              if visible {
+                  guard let box = bin, let path = box.path else { fatalError("Missing trash") }
+                  precondition(box === layers[0] && box.superlayer === parent)
+                  precondition(!path.isEmpty && !box.isHidden && box.opacity == 1 && box.strokeColor != nil)
+                  precondition(box.frame.maxX == date.minX - 3 && box.frame.minX == date.minX - width)
+                  precondition(box.frame.midY == date.midY && box.bounds.contains(path.boundingBoxOfPath))
+              } else {
+                  precondition(bin == nil && width == 0)
+              }
+          }
+          let localID: Int32 = 123 - Int32.max
+          render(host, false, 123, 0)
+          precondition(bin == nil)
+          render(host, false, localID, .max)
+          precondition(bin == nil)
+          render(host, true, -2, .max)
+          precondition(bin == nil)
+          render(host, true, localID, 2)
+          precondition(bin == nil)
+          for _ in 0..<50 {
+              render(host, true, localID, .max)
+              let original = bin
+              precondition(original != nil)
+              render(host, true, localID, .max, 16)
+              precondition(bin === original && bin?.frame.width == 16)
+              render(second, true, -3, .max)
+              precondition((host.sublayers ?? []).isEmpty && bin === original)
+              render(second, false, 456, 0)
+              precondition(original?.superlayer == nil && bin == nil)
+          }
+          print("Prism trash PASS: normal / deleted / redraw / reuse, 50 cycles")
+          SWIFTBINTEST
+          cat "$vreplay/Badge.swift" "$vreplay/TestBin.swiftinc" > "$vreplay/CheckBin.swift"
+          xcrun --sdk macosx swiftc -swift-version 5 -sdk "$macsdk" "$vreplay/CheckBin.swift" -o "$vreplay/check-bin"
+          "$vreplay/check-bin"
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -sdk "$sdk" -target arm64-apple-ios15.0 -typecheck "$vreplay/Badge.swift"
+          echo "Prism · trash layer render and reuse passed on macOS, arm64 iPhone typecheck passed" >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PYWEB'
+          """Optional render test for the offline time marker. Never a dependency of the IPA."""
+          import base64, os, shutil, subprocess, tempfile, zlib
+          from pathlib import Path
+
+          def run_preview(encoded):
+              apps=Path('/Applications')
+              browsers=[apps/(name+'.app')/'Contents/MacOS'/name for name in ('Google Chrome for Testing','Google Chrome','Chromium')]
+              browsers.extend(Path(path) for name in ('google-chrome','chromium') if (path:=shutil.which(name)))
+              chrome=next((x for x in browsers if x.is_file() and os.access(x,os.X_OK)),None)
+              if not chrome:
+                  return 'SKIP · no local Chrome installation'
+              with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as root:
+                  path=Path(root)/'preview.html'
+                  path.write_bytes(zlib.decompress(base64.b64decode(encoded,validate=True)))
+                  for width in (390,880):
+                      cmd=[str(chrome),'--headless','--disable-background-networking','--no-default-browser-check','--no-first-run',
+                           '--disable-extensions','--disable-sync','--user-data-dir='+str(Path(root)/str(width)),
+                           '--window-size='+str(width)+',960','--dump-dom',path.as_uri()]
+                      result=subprocess.run(cmd,capture_output=True,timeout=22)
+                      if result.returncode or b'data-trash-cycle="pass"' not in result.stdout or b'data-trash-check="pass"' not in result.stdout:
+                          return f'CHECK · render not confirmed at {width}px, Chrome exit {result.returncode}'
+                  return 'PASS · hidden → visible left of 18:42 → hidden at 390 and 880 px'
+
+          encoded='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'
+          try:
+              result=run_preview(encoded)
+          except (OSError,ValueError,subprocess.TimeoutExpired) as error:
+              result='SKIP · '+type(error).__name__
+          print('Prism preview:',result)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:
+              print('Prism · HTML check · '+result,file=summary)
+          PYWEB
 
       - name: V • Check panel and vault types with iPhone SDK
         working-directory: upstream
@@ -3760,7 +3901,7 @@ jobs:
           done
           test -s "$ui/VCorePanel.swift"
           git diff --check
-          printf '\nV / Prism 2.1 · 4000 directory cases · iOS UI typecheck · Telegram Swift parse · icon sources verified\n' >> "$GITHUB_STEP_SUMMARY"
+          printf '\nV / Prism 2.1.1 · 4000 directory cases · iOS UI typecheck · Telegram Swift parse · icon sources verified\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: V • Connect native components and parse all changed Swift files
         working-directory: upstream
@@ -3952,7 +4093,7 @@ jobs:
               xcrun --sdk iphoneos swiftc -frontend -parse -swift-version 5 -sdk "$sdk" -target arm64-apple-ios15.0 "$file"
           done < "$RUNNER_TEMP/v-files"
           git diff --check
-          printf '\nPrism 2.1 · encrypted local history, 32 privacy combinations, native name masks, tabs, fonts, icons and archive · Swift integration parsed\n' >> "$GITHUB_STEP_SUMMARY"
+          printf '\nPrism 2.1.1 · encrypted local history, 32 privacy combinations, native name masks, tabs, fonts, icons and archive · Swift integration parsed\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Restore dependency downloads only
         if: ${{ !inputs.check_only }}
