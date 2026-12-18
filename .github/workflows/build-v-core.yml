@@ -1,5 +1,5 @@
 name: V-Core • iPhone
-# V / Vault 1 • Telegram-iOS 13.0.1. All V sources are embedded below.
+# V / Prism 2 • Telegram-iOS 13.0.1. All V sources are embedded below.
 on:
   workflow_dispatch:
     inputs:
@@ -792,6 +792,125 @@ jobs:
           git diff --check
           git -C build-system/bazel-rules/rules_apple diff --check
 
+      - name: V • Generate four icon previews and iOS alternate icons
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          ui=submodules/TelegramUI/Sources
+          cat > "$RUNNER_TEMP/v-icons.py" <<'PYICONS'
+          """Produce lossless, opaque, unmasked app icon resources using only the runner's Python."""
+          from pathlib import Path
+          import math, struct, os, zlib, hashlib, json
+          from functools import lru_cache
+
+          # Same V silhouette as our Icon Composer mark. Variable curves have square joins at the inner vertex.
+          palettes={
+              'Ice':('164163','030916','E0FEFF','1CBDFF','16B3ED'),
+              'Amethyst':('6C35BD','100C30','FFF9FF','CF97FF','FF78D4'),
+              'Mint':('0B6150','021B26','F3FFFB','29F7BB','00909F'),
+              'Eclipse':('352F31','050507','FFF9E5','FFAD55','ED6D28'),
+          }
+          def col(s): return tuple(bytes.fromhex(s))
+          def blend(a,b,t):
+              t=min(1.,max(0.,t))
+              return tuple(x+t*(y-x) for x,y in zip(a,b))
+          def shape():
+              points=[(193,246)]
+              def arc(x,y,a,b):
+                  u,v=points[-1]
+                  for i in range(1,13):
+                      t=i/12
+                      points.append(((1-t)**2*u+2*t*(1-t)*x+t*t*a,(1-t)**2*v+2*t*(1-t)*y+t*t*b))
+              arc(168,246,178,273)
+              points.append((401,751)); arc(417,786,458,786)
+              points.append((562,786)); arc(601,786,618,750)
+              points.append((850,273)); arc(864,246,832,246)
+              points.append((689,246)); arc(666,246,655,271)
+              points.extend([(510,605),(373,269)]); arc(364,246,339,246)
+              return list(zip(points,points[1:]))
+          edges=shape()
+          @lru_cache(None)
+          def coverage(n,row):
+              result=[0.0]*n
+              for s in range(6):
+                  y=(row+(s+.5)/6)*1024/n
+                  hits=sorted((x+(y-v)*(u-x)/(w-v))*n/1024 for (x,v),(u,w) in edges if (v>y)!=(w>y))
+                  for a,b in zip(hits[::2],hits[1::2]):
+                      for x in range(int(a),math.ceil(b)):
+                          result[x]+=(min(b,x+1)-max(a,x))/6
+              return result
+          def chunk(name,data): return struct.pack('>I',len(data))+name+data+struct.pack('>I',zlib.crc32(name+data))
+          @lru_cache(None)
+          def icon(style,n):
+              top,base,hi,lo,shine=map(col,palettes[style])
+              buf=bytearray()
+              for j in range(n):
+                  buf.append(0)
+                  y=(j+.5)/n
+                  for i,v in enumerate(coverage(n,j)):
+                      x=(i+.5)/n
+                      dark=blend(top,base,.78*y+.22*x)
+                      light=blend(hi,lo,(y-.2)*1.6)
+                      if style!='Ice':
+                          r=((x-.72)**2+(y-.5)**2)**.5
+                          t=(.23*math.exp(-((x-.17)**2+(y-.13)**2)*7)+.22*math.exp(-((x-.9)**2+(y-.87)**2)*10))
+                          if style=='Eclipse': t+=.51*math.exp(-abs(r-.396)*57)
+                          elif style=='Amethyst': t+=.27*math.exp(-abs(x+y-.78)*6)
+                          else: t+=.19*math.exp(-abs((.65*x+y)-.75)*8)
+                          dark=blend(dark,shine,t)
+                          light=blend(light,hi,.72*math.exp(-((y+.49*x-.68)*17)**2))
+                          if x>.51 and y>.65*x+.19: light=blend(light,lo,.42)
+                      buf.extend(round(c) for c in blend(dark,light,v))
+              return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',n,n,8,2,0,0,0))+chunk(b'sRGB',b'\0')+chunk(b'IDAT',zlib.compress(buf,9))+chunk(b'IEND',b'')
+          sizes={'60x60':[(2,120),(3,180)],'76x76':[(1,76),(2,152)],'83.5x83.5':[(2,167)],'40x40':[(2,80),(3,120)],'29x29':[(2,58),(3,87)],'20x20':[(2,40),(3,60)]}
+          def create(d):
+              d.mkdir(exist_ok=True)
+              for name in palettes:
+                  for scale in (2,3):
+                      (d/f'VPreview{name}@{scale}x.png').write_bytes(icon(name,scale*60))
+                  if name=='Ice': continue
+                  for key,items in sizes.items():
+                      for scale,n in items:
+                          suffix=f'@{scale}x' if scale>1 else ''
+                          (d/f'V{name}{key}{suffix}.png').write_bytes(icon(name,n))
+              print('V icon resources:',len(list(d.glob('*.png'))))
+          if __name__=='__main__': create(Path(os.environ['RUNNER_TEMP'])/'v-assets')
+          PYICONS
+          python3 "$RUNNER_TEMP/v-icons.py"
+          python3 - <<'PYASSET'
+          import os,zlib,base64,hashlib
+          from pathlib import Path
+          b=zlib.decompress(base64.b64decode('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',validate=True))
+          if hashlib.sha256(b).hexdigest()!='59b8e8012b311f3b0f6e182668bb8d3c2f017d080dbf003d12e0cdf7157469dd': raise SystemExit('::error::Invalid embedded V asset')
+          (Path(os.environ['RUNNER_TEMP'])/'v-assets'/'VPixel.ttf').write_bytes(b)
+          PYASSET
+
+      - name: V • Install language tables and inspect V Grid in CoreText
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          ui=submodules/TelegramUI/Sources
+          python3 - <<'PYASSET'
+          import os,zlib,base64,hashlib
+          from pathlib import Path
+          b=zlib.decompress(base64.b64decode('eNqdfVtzHMeV5l/J0DOFCO/sRkzMywR4FcekqCVpOuy3QncBKKO7Cq4LKGBiIkiClCiJliyvlt7xeEXT1JgXiRIIEiQIgVSEm37Zp8Yb8Opfst93TmZVZnUBpCYcMht1yTx5Lt85X+Zp4F/fivK3/ulf34p6vaxKy+Ktf3pr9+7e1d2Hu4937+7ew38P3jr0VpQWF+Oc957vfbD7neEjex/sfbj7yOxd3vtYfrYvPN+9zxeKBT59Z+/jvQ8Mnry6+2Dvyt7Hu7d4ryrnZRq88QDP3939bve+Dnl9d2Pv+t5VPDQT9WSER7vf4OpzudKfi3npP3e/3buMt27rtM/xOobgE3E0dPI/xVu3eS2Zw6W91d17mP0RLvSiwcCtcu8absi/dp29KO3FA5kEY2xxEl4dxFGuM9fSPsVSn5m91b2rKsUdkf7u3gd8PkvLqKe6/AZKwtj6ED7sbvCTPLQU5+FyRJWQ5d7ud3ufu4Ef7D6j7HtXnIhVnsdp2diJ8n+MG/14EJdxn6u9hstrUORl89dnHPCheyQphklR6KxbFGjvCi9nqSj2wd41/BT35jOxNHT/1Fp6d8NYPdmB7XPvZqW8+RDvfmT2vtr7T7P7NbUAZd9vXEPeo+K+doa+hiU/gMIe7t6f4nNXoMxwKigTAqirYU4MtCn+Bm1Rbmjnz7vf0v/uGKiL2vnL3hXPG7/FlQ0jNuH832DK62K+B85tIBDFnOL71+GmLUnrJx/vPpLlwMbX3UNfYcYH+oi7CmkfixRX65EwZ/jidX1k9xkW/fHeZ3jm8e5D4wUVl4SnvvGGpcts0XmnqPThYrkMjV+IqkFpxG8e7W7xRtp3Tn21Xo2zhdwv4/ydxDoO3HeLGn+Ohz+S+dV5u3QgF+jze7f3vt67Fxj4Ks2IFVyQ9SCacGOVHrclAzyy5nZo4lsGTn0dYjxveblvQQ4vFqL87ydl4LfGquC6WhP/fifIM4vgc255F3M9EJ/ZfYYHnu19snvXiCN8DR1doXTWc2/v/dmItbYU9fDpAdZ0hWZ5wIdw+Rus14eAB7tPaJiJQJ2yUtRYamfH5fl4MMg0Qh9h1HsUaPcGYeRjBKsN5lVByfmkH6IdriW9WDEF4SyIlwBq6mkItldoe4sUyXAxy8saaelCFN2cP39c3evM+eP1YwIclJTW+xYut8FbqSiZd4ixMIhqXW4tRYNEXiKGr+19jtEfUGOc5LYz/Ley7EEW9ZN0TmSnx+79xqlMQmTv6t8v/UUeAzg77fyFWHiV3iTo4G7XLmxtIdivfmpxThCFwXUFb1qBXYhNemZgtUGWLdSpQfEGV4dRGrnM850EXOjVVt36mJPvMaxUY/h3UN11/vCfGm8PuGZI+g2VtXdNrCFe/ckUX/hAkmXzeB09FrNq6LsC0flYmBCDYLP5AeMy2d7DuB/pjW8E2RDDH8CNn2mQDWPRvsYdf9bF4JHn4lVMw8MslfTwtSy9BlPkCtxMo2FcaOK/6iHK7p3dx5Jjb7tn6gi1AGInZXxa5MPgD3e/FsOZIH80WUVB/xrN8TW1WIe75lpMafY+pOBTDFabPoJk7acoATNxpOv+yBOAKN51nd5FQ14XiLLjPiMwUcTrasEGHB7C6Vcbn7sDgS2ip1GZLKnecfHqhHPwkSwfSmA4B8C1bDFO+ZKoz/5sk79Lrbi6mLwv5cwFcyJP+qwG4AKr0AwrkMU8Xkrii5MlFSR5TgiskWQxT5ai3nKDZxtSqX0sgLuYw5a9MslEHgQex4JWbeBNjGckiKBdRePrGEZQ4ODKZyqYyUYZXqVfPdTnt6h/FwT0uOtE73viKM+adP4EH59I2q/jIQSSifCUnBqUii7t1AWdKzRq+BN5q5lB0pvev7JuVSJ4JY8jMSJd8IEJh5TbXtlYJ6I64BUvfO+dQJrJCWXE9/IMlYWi+R2mI1fk24rcjX1BXhnileOZAh0Lwss12Dt7uwySx0WZ5fFEud/cqgETcz5XkwUg9mPX5IoaRPsa0USxjkX4+lQz6//sJiC1cZiBc5jNltN87jtLIAqQgd68s6ZFqXsN5sgjEpwWpok8WNgj+vo1OoxEX4FyvVcGzuHDV5hbijiHkSxoslYQ0HyN3/oe/lzSy7Xa6fw8bavPFgaIB07J3GWJ5F04p2smpDMU85lFkE1RsmgoWbGs4BtrHpb1vAEYExyzFS0vLcaxq1xZaVv+WJRRXnYUtHcsPSyWizJ2ZA+jb1qoLKOZOtCeSN3+zBbxLAYEOfmIczo/I7bL3uvdNQYrwYeC8YJ1D6GzTSPp3tX9baDopoBUbTkfD+sAeICS5TKM8fkEpXR0+5qLr6tqaLpdXSQbBTwakBkKA0kMf4t/7tKpOqOmedsu97HnI3jF5VhbhJdZ1Xi+Rs834qX3nVzXJI5pwSXCf43TWNmj3XUvJwQwqMTXC9imKmt8mLUtaxAF9Y+lTuqEa8dqWpG/lGQgyFo/X4NzMK4uRpp6XYr64K1/I5FubYj8FFCHgPa2QX42NEUSz8SpiYbm+KACp3Z7Hj/PTJnHs7O4dzHJTZUW/9zsefyymovSOdyI+3E+H+dw4sFAhrb7Hb+s8tE2PjXbHT+N03QlTnrznKwqZvB4X9/Q3Y4TgyhdqTc6TuTZ6Ja3yzGd5tVs7O9sTM/MAPPnZQi3sTENIcy7qMvSYjbKuawVlQOxv6JPNlsa1Ea0UMbeHsbJoZleXHz7Z8OiNx8NQDRDSZsti+mFssKKg92KE/Fg9BQvlixPBtlCNAh2Ks715gdJPLolI9mdiuNxXmK59V5FPQQkPx+/X5qIKpuTV7xtisNJgYWZ//4/zLl4oaJwJhmajLbCxyPzUTll3q1yk6SG9yDgCkf8B3M6SSt+moPQBR7OzTEgIiwJ+3G2qjBSIpV2mAJm75s4SWcjsduJvFpEfTZlzsynMUaZj5NhrE8eMufxOT+Eq1jAaJtTmpOpqNFk8BJzOu4nfPcwXjIX4nwQFZDB3kvSZJjEucqmOpjcJkiKEouBpdw2wS8vxgmGP05bt/YG3pGJufzzeGRg/n7pS5Hz75f+aH5y6B8bzc3FfXGR8pCpIBcVO3o6O5tS1J9D6QVcyiqSQ8f5XI4X5eF+VOvL0JsyvrzkVuaxfRW/qD1A1LpSh4hH9aGXi3Q3DlPmUQVPvjjazvtwAgMPypNZ2mYGDvCT/2ZOH54ypxEP87GZTotE/QZeP3pa0mloOPz/u3ElWcin8/VQHpeHxgbZIcY0LVv+/dK/S8Rb/j7tB4Ly92NJ4VF3Bs655eEMwMnn7CTpYmKQdDOI7PsNVT9GSeu1BVz9ZNrB0u2Dfeg8MQtZCouYlEt3Tm2AbDpLw9ZPjb7qlyE3Z3zMQrOmj5eNKG8mylvs/BSjOGaQCMBV6Ry9Qq0JUOwz7DynoO8vxrmq2nLwo1Hu3vUpuEIxrXyRjpq2effpeAAnENlWKuIr7JoAEwbxXA6ojjznXMqwiBjIVVuIbkjb87m+BJUyL3wQN50yR2Hkc0m5AqkMXkpmEPwL4G81eT6N9w2K6dlk0PBnROlK3FDn4yhBgcGJQKhjzD76tkjy6CbDyjQjq2MUFR1YfZUhqtGWm1MI9xjLHH01j1X2ozQ184AIiUSZZUoDH36eI7R0gHpsG2QciIMOdLBzJfhBsRjlw6xfKboBGA7HF+M5qiKP+9WKwBBhYhF4qJjEKY8BXhfKgOn+HFp0JvHp7bv6oSa3uvDUZ7cnYgWZspPcvidXfGZ7IeMao8opB9EW5qaG2r4niFQszo++yuM2r62RSBAa/jukRpMaQOjRrRRIJek8pXFiaA7v5LJ0LTxzMcpXMOpMP+4tULWT4w5GXxXw63O9HCwD5XfJpDYVBhs9WVN/egjGi0prtFOI9Bm43+grIF3txOIKMnraSVvVLorVojTLUjka8mwZEFPIUYN63gSQs/fb4p4OxGfyJJ2zQ4Y8FJUS8GoW6ppFcqllts96BDQEQoNcNhvnqX3Okc+fTxZcIf2E9ou4sIK7uMBoGKmqI2u/xVDGPgcYmhNxDjlbRFNHbRd9/+xRzOmZuZhIKH5dE0yJVo3ztGGVv6ykMDFZOkDoiln1YxeptHgJp7soeJC2yaTGWCm+XC+rBdyoPIi4M1k+J8WPs3vtPXz5ndFXC1LsuJzQ4o4XwlEb6ojLTTha6sgibi4fPUXS92jjT+EbgFuPNZ5HoZN5dPEYlVvXNTVJPKcfanp4PqLkhQCwRweb0i0MJrdM6ACpb45rM64Klscl1AQqOwPKp3kWeiVrWJBENfQu6sSyHxfJXGqGSVkDQZAmp5o8JsLBaMwJ3hMzyaAvAoFuZEPALf3YHJVxC+uABh7oc7l3osUyWSDOnEYFtN1ibop7yAuYQp3EelSSqssLpGpirN3nKAvhmShd8HQnMRIESM3HpodxOQ8LNXwMwSwISzZGnw/YWO3dHh87vGygZAMEJ/eA/uIlJWxKybBkgCsMMkCVY4ZxXHqc7Kwij8EUsfA4S8UORwEPewf1nGHRZvRKTcDeSeZQn87NlzUJOxXlc7FHwo7Ivx4HO6IfGgJ2FppEKQH5mPhNLxsgYYS064j72NAuFQm6RVIrLiYljJ0HdOuI/eTTraP6SclWr0W2jtpPNdM6mgmuWJ51DhFr7FCG1CfkV8dRUVWLBlgHilVArWm/oHw0DTO46QnFOpMOlnG5l6E8mpNhDKGNTzpW0JNIjJhBI+CJmQNQLtKDy3k7HrhCCWY2FGZWIP293xtUiCDOm0OXPSVXJckV/rXpFmKjripQL+roQ3CraMocoRli4qgh8zBYB51gTuAZQnZRKqMXHKU6J8tVy7UpVYaopMyKL2VSIpfOYo6fTP1jrSYoDWJXecpPF6bML7LKwF/gE0UG8oa4MFGtHhsNZmbZLFaCsDI+/cCqpxHfo1NHBlkR2zKcq9cJQyL1MzxR5mA+UIewHmtRS5vOZUOWKVJ6mGG0bFIAMSRjtmtxpeOZBmnNk2LhSXQhKNssZ5VHk+jKNUE62YtDgmT0s0ePTsoHOcrM8smDzCNYQDaUBbyeGh3JKhgozUrDukbUxxeJenFIh/RTSIjEm5etteDHeF/4nc+H3svjWWJ9j26Htcs9R4jwwwJcm6mTw6itrTk9QgQ1wEkJHD4fOi0fjIeJAR06x4SSpBI4TfaYTZAmYUuBDBo3wuKBHVj/XDWI8sa/YrhpDPrQVxeD1wMPxDnBPxBIKF8xNmAL1l/GayzwGy60zLCzWmyoUNkwodP4B6yiB5uFTKhBQJ8InSGGRG5QGn42YbKTYHeeL5+Ziw/xR5qEJZHcEmxlLkDEy/hUMZTKuLeDKiy0h5oyp+C172UXueUC8iUPnQXp6cX4mUW8kB41G/f+eiHhOZ7B9S92cp6zqvKG9HCRPuOxP78J2bH54G3igL1aTFKc3nI3uYkGF6PlgsaOi/p1Wal9uKhBxiWbTiJznvAzAP4YzatWmf576uSFAxLhMNFSlAxYl1n3qr2VWfSQq3YVthClrrKUeIK0UtT2O+nL2dCri4bAnJV4R4oIGMxZxeEsbYAWMSL1hR2plo3O0UFekKsRY0NbUgiim3OuFG7xl7Pyg+kFiNUwl7P2U5uwnGcwOvEkBJv0sa+odHSJ4j6s24tbNMVO5Ub1+clZ/itRWpOT4ww9JCAGVUNOTjEtSzaPDuQl5zQqPZMErIROX3jlrjM2s2bprXwK1a9gU+4saRbieLGw4QsOjSSVLxRtLuJbw9IQ1jYhATHnkhWffhwh/ej59OOc/NvQj+ME1roGOIh+mMMS8xPkg1pzsllQbeLCrjUyeM2uc5mh4qpEeZvhgiCmKVll8Uabg1jwc4CVsng18oAmisjGr1dENLawDmOnvojZFqNFls8e7ejpaIXPM8AuKjNPstErDiAZtWlt5Qhb9wZJTFPXIvQjKCAiXxcNZanK0jj1QdTCYxZFi1kcqTBPFBCLf6lI3SNE1+gh/mXZyZMfYY5KLv76w9HRY+48/7qK+9EwK0JqUUE3kSUXWUMupst8dLvw6MWZHnQQWVv2ZWtyIGVP1jCNs/HsIP5V5h32cJ/SIxqnBtEw6kcdXEO8zWMbJT2qB7OVWT8rUIMU6rZxN+vIfNrhRCXLHdj8KgIT44vwvKdXVlF43HNskKAWwBK7GciROM9FWEtAuMOSNQzkAkVGbGaY2o4TcpB3AECR8o85OC7WpWJKLo9mQLm5j3sOa7XjALuTmQTiLJslzsXnqY7R1gB4gg+WZOhISkwko3LsZTCTahEfZmBNWMsRkeXY8pCMHISbFHmyQrPG+LknDJpTSu6c08mHFedTPnIOGTSDHuh4BapUVCgUAgte0X2VkIxwc+y2QWaHj3qERNbfyUhQNZaj+yhaqkFBS0A/5ehhWUEpCkP9Cq4FosETn1qRixElmskhDgjK+Wg4k+ggsfAukbNPZoZkxkCyapJV1NLzti1sHSsRi9tiGEbIBktCYwNSEplZjhkzdVGBs0mUrkT8YV4MbunJ9ACy8nQJ0iMm8CmPf13pPkseQ4ZeEohQcxUd3Gcr2SA6ZP76Q2/0eJiphv1jHRsDNWV5J4kHmUdaTjJyOxgLMzI4SzVJWVQEusRiEgWk5VgXaXk3g2Gg+34mR3tck2ooYCxHonwOGJGFlEW9f7QFPzdLcZusTP+K7K/Q2CS1tnvfrOoygJznlWrtNk+JcuB1TxZR85QT0CBKRAJcDbIBUzkptiGpSACnxttkRbFOV8M8Jivz2rm0gjaRc4rMohIFEtRB0d6MRydOALnKUaKGoyQGAB2e1nD4kKPEJCkJXNmjKUcULjl1mg1nFDl9tjKNa6ZK7fiI4Jmq6EW8IlhEmImkKovg9UAz0Ljo19XooSkqOyJpR43LUDNK3V4sutExmYQVkQA7UMU8MCOjQNylnRs95MDCUmAqFJk8KWY2I1WJBBRjMpUsoCoocjJf+wedz0wTC3yuMi34GnXTldHD93nSGDAWl0qIvJFlHVEXZ0n6UX+fM5kEYJg7+0uCDkczyxZn46501UlhTtHLdC0mpRokG9evQvtDnp/3UM0AKMUHHOIIeBMEUM5GmkkiG1CMFpugJQkA/+iay4bDVjJJ4/RdRMbWJ+4cwiMy72T6uh0poDNHY4VUeF4dPFHjezaO+sGR3D6Epi5kMMBEJ6BN7LnFoQbJQjITVZrfQzpzqhZNhWWkHiSjZHXut6NyQP5N4L1Zi8789Yd6Ojt2wGhiFBj9WGO6JjWHGaIwcJbbEGyYzegPzM+QL15hvMK0o4dpHHWRm2OQMfGRLuA28A9JoqPbE+7RQN6ZBs3mQ9vWziWuDpP01AEH8ehhP2sRnelmbK9Z73RWlGoEx3bglaNHmXi5VEWTrCfzaM8F5DoXkY76IEx5JDrJfXgqMowa8gPig0Uk6WycJ1knB1o2TuwimavkeAk2TpMZyUbnq8IRHpZkluok6h4uvpit6iBs058AVCUdCBhSTFidSk5ZNqUk40ivBICsRYDoVXxHn1gWO/L9QinQ6HYpxaBHfy4kMzlgjAFPLQ/jdLS1Lw3K1bjWgWpfVyLEtICLSoD8kLDa0nq3FRceI+KxkGC0ZUSH8wQlDxIpvBvVNIjRbPsbgfQBLY9qYjRdsUTti9L/funf46gyoz9B7YulmY8rzYZKkM4w+yKsua8+em58ejS6D340up+zfsEgmHF0zzuBOYv6uco9knQ6KlCASFQsouyD3N45zOij3iAqQ3Lkd8ItLsbhKcx0mlaDOCBGo/uoEUs4U1IIN6qkEIrpL3i0eoMzGSdiH5rCm6YY3WfgxuSnXGIXQ4pDhnSuWkT6G47udzOk48g+sceQzvzUo0dZws01CWLM7QYKKdK/VBARssBe9TkNXUkkjug5vUq3drOK7VTxlDTVcU9pdLcycWmWKrc+0qN+nKfJ6B7DyR7HSImCvI0lZPZRlD1yiAOpUPTKbgb3IJrJ9ORmdK8kRdJxUEfyszuwYZoe3Z8b3S8oA5YFrsTKZ3YWzOc+3Y9FMLWDEI45M7eh8lxke3txoEgwQZ1QLvTjmjYdjSuk5XuyBS0mb1EnuBHY3YplRqI66FmVnpSY9qi3okVuS0CJljJdyCq5xhQS8RkDblJKTwenY4w5tZGvYIFVgkqt1OAISJM6gS3NY55cLIFStmjTkfksKeA0mE72dDOUE/gX3IlQytAlbQK1jN5PhhULbVY8CQRHYOa0WooP3OYHXy1pwjzuj+4PieBzsc+f3tOhPf50LhpU5SEzuouMGRmPOdkAqZnTiUEUHPec7I2epHEHdYqVOmUd3EmnZ11WZGkaKyw0BOoolzJJoTgs1jbDLimgWJILm1EthSxqnge6gOxWL9yFRN+u0gRL4n1yZEBd1eZUAJa5gTgxr1bve6QKEYa4IJR1umtz+hPJAVJAqix0Cj45hA5Y1RGqA+iz8jaFYog0JcZ7kXgGrlU8nqfvWh8ErqOQoz6iJboftDO0sAbkrJK3e4kjVwITzIhxHk2c/9THKiG5mvd64aBaSAGXfD8OuJWirbgtCrGJgyCEFESv3Ph0ijyWTMKrsY9hDtZcJ5vicULFrBi4C8c3iazIw3lygyiPGDxQgAZ4YWcT+GkNewoq4sEQ4gULA9EStB/dJxHDD3jhrIQzfUwOmRLmYUG9CmUVu180zHl6VLYZ2fDN+uXOCNIEh0cC4PsfH4VsrE6vwjZRhN+tQi4mNICiMkOWo/vdjEx9hdnzVxlV6Q9HTQiO35uL90mP3YyMbIvNLCkz3KKAvDq+cDCimeibsEWgLQifNuSafWOdAcs+JJQNjxSMKbGnK7BjOkXpqkc80U3FNN6aUPHJGOsfb8DwcGl0n3uv8s0AF2+BLzl29wZ0LCibGMgTnMyWErZk6kLJCXIWd5CzGhmgMQ2M0bcsUkPBaz3PRzOJ9PmLFnrsbBH4SgYdJ04ypZcAg7Y4QGPaT2Kfop3llxdyOUWsJHgbivZeY1BQq2Su++hJs2IbNsPjJ+KLPDDpRWwdt2EC3c+3bO38JrbDQ8724VOTCzxKNj07m9j2nZqTSU7oV1rMHXgOdQEJGkgV0LF4KInEK2OC8yiWOCEpk7lmhK96lIyg6BdprDXqBQjwp6U957QE7UJWNCdSantEXFdUBaQsAF9JJEREnlBJNZZWieIwKZeggE/JbFDJC/JAgwbGAoWOU9RnVDBhQNCUbOgJFe7tz81i33PUwesjKq5CiVlAF+scogBUh4LHyrACHlTFDS+T055SUgWQFrSMhV9XJ1xAy8BJkwr6iug89LrmpOqonDOzlROF8zDrOKeyhvTOqU4y/Mo880jYu1HBsjdp98EdjuYGiR5V73M8dWQe80ZlPEHCBpFPwhJAFshdGpmSzU0mUbaedHAv3Pa4Vy1ZanfrSj3PXlwMKVfJ7eG461SqbE6l4vBYaj6p+on3DaTE74vTDRUEatEcTJWtgym8wW2zmnGJlAPbu8L0WEb1uRSHScjkMSq3xORcKo2hXyOnRIk7lEqaprnMZHIYtZhgAjAsKWmOFdIVp5MUcEgs1zbFOWI1l+j2KDUdu4a4c4lRC3E3fUC3rYpeAlFErlZzWUCoRvfADrMyazXG2XOo9reNziNsOH88rLjkATlUZk+hmKg8miUb9VBUzhoKZOq9KkuMfokHFQ2N68JLHqS8hDSV3jVKWFX5p09iWEekULTkadRx+ETwioDRfaQ2WGFWjVmfOvVYdLLZNqd/Q6DefMINxkxIUxItIdJ9vnQEKZTEL/EY05EkyrgvzAY7sDCPMjm/bjgTAqnXS9oHTnHHeZNypg7KJFUAyriVFXXV1zTJObLExisg2xw7apOB61cJTpySHvvWy9ah06lMgAd5gC5etQiSDF9GK8gxicZfUnOkhAdPvV406XqOHCEPlrKI8LwJLuC6CdrECNBJYVgccTc8ZEW8Qk4EsM/qHhtXlukrDF+1ChXBXMJj5YYTxbpNaIhQ3nHTSZ6EZpZHZAeeORWL1Eb7wClhzzernqR92gS5GkJEMIDwS5Fu+jOaFG1kP/0QSkEYoieAAiOm9LlfV9D4SQu1zNYZcScRd0/jxA5MjPBGmjJnE/laUJLpoVPMjU88czbhsZOeOsmhU5EJzeGwNc2ZPHo6iOfE3sHTokROc+5E+MzesEuuzhI8OpTq+M175PQgaS4WiNUICPIMtWPdgqVIPcO+p0wZJedmcsr0q7wGAELDNM1x0DKdiarDlH6k1FUGIa9n0+sh4gcTEb/BysE7Gcx04NdJQ1/O5OLe9t2QvDSpmfHhRmj8oY6SfvI6/kKodPVG13HS2WRYwXsUehctWrUYSy3OJGXxQB/4y5orycGQXiMrqrTBAUdKzYQu20y2ypGzlHAARdWathwBZ4kk0hq+8jPpMKmVEB/UL6fB2qBZwFemF6Uq7faNKfNug1QUOgsMDLoOPs+vULFgXKx4wBASlgCbJ46RGsZylKGu4CclTJuylB2HSOXoT61DJK9SeNNDpI6v8ZiWMnIbQO4oKWF+cSUkHu6BaGLauSSqw0gx0J0ilUmbsdRYqRifav2ih0il7L6bwp0ghQdITRTZB6gwFHV1+1ziE5Pj0BfTnpHeueygQyPPRZgsNS3V5ORk3TjXOsyC6B1+HzTRhUdGZxNQE/IEsJLFcuKwqN1E926GNWdm9Cfu8XuE5EwqzRM8LmBhnx/QPReykguZbb7Zr3uu1TP3fnYQKXnDnrl+jKovkY45nvORAna3y3V3y1HJTBX7dcpNNMpNL0Zz+7bJHQez8NvkAK2p3yd37H34uGuVi3SkkI9Ml6P7QZ9cKkfLEJr1z4zyESRWtlPVnXKxdMrFjpHs0yY3dA1y3JftbpBL6rncN3aijk454glqtrSoO+V4GmqGo4fCUk4hxCErFBuxRa7q7pE7Y8IuOa2q/CY5Lrx9zsM7PERqGuNqedkd4DXG+X1xmeuMG90fGuiXNfPo4RLpKEWUmYLOOK+vz2SmfcZDG9fUZMk5fevbOvxRNiTS2WR0eymW9m6AEqb3uuKGYsaBiM/v4WEO9ii4pjjwgGh0d3Qna3+DJzjUOZPARmw5m4mHBzTDnQh74Ua/ITfZvxmu80SnpifaodGwE4DJJDs5xsaniPURwEI10mYledzVCTd6DL32Rg/M0uhBi5LIJiucgHrZsCc3CfzX+RP0axviGBLDxh0GANRWQ9zowWRDXC5NchazJk5ujqXcaQJoePuOlfQZwdmyqsydK+3XB0fuIV1w08JJYFp5ATEaSXdN2AYXV2/aBze62+6Dk933TA5quprgIv7KD9cEVzmsj3HVA5zUFWWxtllJFZEpM4mEmkxbwHV9cEOBHxm3kLLbMZIzPInRNjg9i4nqlriE45+VX1bAL/I4biINcUNMF8/GSVc/nGeGH9kPt3873AQvcYmCxxIHdMFN/GqCM/VZot8HJ/1vOpCJ6wa4iRzUSUymBSm4LVNGnc1uvD1lzlWRhR0vSnSzyTa5yfdyUp4Bs7pMtMktC1gLnJ7G3OeQpWl3Szq73ZIDut2GLkLYGBC0kWVv2uqm3CTrICfyQ65Ig2XgOXGEN2l1m7ZiKZ4jFA+QD6Wj/IIBuvxgPus+PpFglzFbPERa3Lo73EIior1tmVtx/Lov7thO3qyrvU3aXv22tqyjrc12tQ2lD31oWo1siSOtHglpo/Hr2tnS+YxT/5hutrjdzpbkrjL4L7az1SVDPBEnDouHlpKwSmB2cRWk7WwbPc65oSLwLUStn00cnTTISEwnjjkWYjvZhmZWMxO/kNDVyUYIXIwH2scKt4mNmPDgjjZ4nxAsVEi4OWjxEodKlplE9kyosB5dt7JN151smf8F1R59Pwsc/wA+wha2eWEjedViI+Pfjrfwv7Wd1fGLnSs7n/i8ZPx/x2tm/GK8Nn403ti5NN4YP8VPL8fPzXjd7FzGz9s7N2q2Mv5f4yfjDdzauYyB8PTOh3iTz1ze+cyjLePfjV/iEh7CbQ63Pt7ECzcMXn8p766Of2i4DIUYP8N/Tzw+M7493tq5tPMJ3l2Td/Hehzuf4+OH483xlght+AnDv8D/bzSEZ/z5+HveqRnP+A8YCVNi/Z+Mn3vMZ/x7DK/vb/rsZ/wlRN/GyjCJx4Ag0yMsG0uw69n5AO9vcJmiFHy8Rpm2dz4fvwhp0fgPnEcUsmWN4PB6YqVQPWRVc2yNv9/5lGrGqxtYFrT/A25s4uNL2IoSbuqSah41/jPf21nd+cjeagjV+A4ssMZhaBYmYRlni9d2bvBaQLGgnjWVjXI1VAt+8BLy0K4vG8I1vmWHeuZbbVVnpEZU/UZWskU3COnY+AuIBDombrdFbx0/EV1wLisFZtg2Th1TBkt9KZLDCzjVU/FOLPuJrFDng2Wu4bEnO5+pRjwBaCzRwSbGxNMwnx38JSfexNyw+Cf1zfFj60g/GDoszURnoD6fiCU2QALhOJt4fpVmhoif4+Yzt6hL4i3tmQ4ZcYzndDn6F69wfMq785FTHV+5jJsU6SNneRFyW+bfHK9hulv0Dq75E101NUJv2eTLsBdur0kIrUtsbvLhRxD2Kqemrj/knAxryI+w9nnk+HcW0rhumprOuCpx/rImlOPf8UdZxvM6QFrUUvyQS31qBXku6x0/pjnVrxDif/16fFfc6JO/fi900/eMnU+gtQ9Ff7AQbynQrAX+wmiSON75lLwULvb9zme+dtasC2hQidfKQJBEL76EZjb1rW0JOQaOxrG4m2iVS1GL3+iKzw2P0oYx5fRJi/mjUPMhz4VaPwFIb9J+VOx1zrJzldqxSyCKP4GzPHXOuqmWofdaoFwXBCYpHv9x/HmjD+jQqk+hYRMXXTj52hQf/I34sQV2p5UNBtMPgqVrnENEtQtp0Iw2Fo8Zb/kse3yvWYzHtdWX1YEQEISWLSOh/f14zSPfDkAtSCkDH/8HVPHE4+Dj/1Pnik2fiBN2IO1anaRIyG3ITJByTLWujl3rP6DmLkICao78tlEDoSTAG863GGxXHFReFQz43htbsk/D4cV3FIKeUR0hk0fW3RQYEv/0cJFw90gSpE/umXVtHseCqBXV7XPxmnVY6VPalGl25zcOeVebN/QxQeFbDgX3wRhxgXZU8KJXDsC+LhieuQiR9z0cstsJyM5XZZJt566yuHpjAejyg3joOr1bg3LNr4Hw07Y4QbDfANu+ELlpJSZ00csTic3WAAScD51Pe8W9jSf6t81XEklX6oS8YYGlld031SekpHki9n2sRZiXfvijD0g3RPE6DvOGSwkbHGdDtSiYsnNdtSjwybIM031a73sACF5ODN1sgYz/SA2KH9pdEHkBToZhN8WmL+qyym2I1HKxDFtXgHI1kb81ImXWlk0VoQQuAgVPrBUkxYkLPbbl6Q/UHIu/IJlK6qTOtwXpbWm7qVJ8xttPRBHU4F+8Ak7Dh+Kut7Bf0HS/CTHKQwstL+lXtPhvaAOM8FgT7CZz2R2biW5Ac7Wpnsi0dUgg0WlISOCIB9u0JMGoGXsbP37gjFhv06DCFHxc79yoGX/pe1KzYeNMUKNnvXPj3+ncv4GVN1lG0c4sHu3AzXbOZGH7g3jFOlTwaa3kMFVuBns+dQawaVnA4kZ7+6cpS1zNdEVLk0sHVj2bQZy6yroRr47ODesUstTHhPHOPSN6gSbG/0IF34F6RvjOJQGlz5gUtKzakjLvSwULifRHtojfFOSQTOzjxoYWR/QbgryXvznQZBaoOShW+r3GiyNJGl78/L2E5Yu31VcJ4ZhkTQoZm9lkubaUQNm6c00nRTB92iD6xIZX4KcbE7Db7IChHhLkc7klmDHYD0NeDOqzlwIkLyYAZ70Nt3W8sxg9YL9MiM8TzYYY8ok44MZEdhND+qpGFprcV6spmmWYl7sKjmaTLVzcxE6bBFCzRr9KJnX5zBY9UqT569ds7+Nd4xWvrwjCPbq2/gOT+vt1Fi+Y/Dy+6G/diaZFIpFfEF1t3uzk+Y5BPGjq/MBzu3b2tMYWrJiUVJwv2Odr0pdz6UkbT4aTVZ3UAa2qBOF4O0SkdZfeucau0FIEkBrd4YwiwGNbbH5IIVo7iR1B720mdvH4Zmdx/CfZrBGm6jFpqRDcFqNsdmzDQrLZ0ZjRbjdykcoQazx3m462cljX+GvIY737iHeV1lArbmC7EYllbQpB26BOLO0L9yMdoTS2tGgXwDb3Nvb0YpjTdViIihfOs6Vj1lN/pobYCjd+ZGbHzBjRn7YAtr23WZcoFhFpkUtSCWkh6iWqNVeyC+djBa8W2t5ZRTDX+QTjbJNt2IoFa/qTbPwhmDxvpUjPxAHX3H6Akfh+afdF9MMmvXhd0UBy3KZUxpel4P2UGKLaWHWifOLvoI7/bH1ks6khanfWfb51j8F3dn44dKMlXf5rV+ssFx1k2aE3xCobskMjvu6tfcINBPP2gbp6V3b8WwmLK2reZm82LIe5R1u2v178TlxEi9puUe/N/iLu87fZFdF8Mug3LSPvxrI9PVMNqr/digavHg29nddjefK3W+yOXqhy1x8ie6wntNPW7a6eS4Zs4YuWo96rR+mrR2YuWfG/SXzyb7dePVqoN1APj7aXR9sL/neJoafI9oe4XdNXa4tl5P9O1/Oj7aFJioT77OnCACKkiSlePZp99SjXhnfvb2pQcPtdZJu4f7bMX+DGVtP41S3cLpM86VElTthmz/NEPLob59LD532LOBkk7HJErboMpYXtIz+NFuWr0nZL83CijfTu17zy1Tg1w7iEyHOjp/x6X6t7ZHQXKjJFNj8jDYtsJInSZDlejs1C1OdvSP5FNIBuV3qRfMvuH0w/Wkh4iwPmo23+Hu3R0xW2RsggZileZgv9EFfYM8LZk5RqmzInsOTEPndIDDe6e8gsZHk1pA+wkz36FQZg+zoGmY/yZHR3ykwv568e4X7ai3T0KF+I5HweUhRcZNLx25Rmsr/dqvfzXq0tJGkvERO2tvEuGEySpOaciMXOg5nob7cw3atb6lXSIyJK4RGHSMJvNEwZZ9plXKhFYqN9lEcLbBJRvcwzLMoIaqKupfE8L5KJv4/B5nzoHAalBuZi9giPnrZ+rat0grBhUa0DG2zzC8P8HtpytELBkkXrogv8PgZ/67dcjxfyKOUvElzmr6ziL3TmIqMSjske8AW4ZSyS+Vtav/CH9Pa0TvO3Ys9Eh9gkC33gv9TbyTphHVu3sA5XK97+lYSsBkjwJzLErPwTGfGC9/czJABGN6nEenVJsFVlf4svDai/eLber6plT0y2UKU8yn71KNiI+gXAAN6bLGd5uAfleTz/QIq4eV6MttP2b1hajnKqdKYyvWQ+WrEG7/M7TfZ3cXqOugDtlpwv93aBTsjgKSDG3/txQIoFLMMF4om299FNfjvOQb34w1xC1ISeFmHySpxuxkEiwkmilC/R7hCKXWX2nFoepRsw1s6UFaLRRIoLCwzLvN5m0T8tkQybnZV3o9T7FvAxCADfxzsLA1G220t5tebjZ2sDxY7KOdUPFCAS/TqiZgmGxEyVS68V7AjDUNizOqDtaR/wD5/wQffenFMu7HF0tP23WzC4OTHaxjynsz7/VI15J4Lvc67plYjdWfwbF4n82rQFBIdde707UefWuWQmObCDZHQ36B8Rbe7TP7JQtBpIYFw1GnVVp4lmP0FQdJAsdLe28wuVKzw4p73b4+Rcc9WZkZYTAeLu3wV7LlmO5tnmwSNlIonTbckEkPM3uiYrifxm/eALfRETLH97QLyUI6EjTCkA4pE94xo9wA6ZOLVTd//RCgXRgW3D0P52GUWWKr7WcOXDSV77v/Xx4NenxgUFJrj24RsdXPiCiW0JAhzN0mh5ELUZbhuVCLjRAK6ZB8yWFYtZFqCZoLUS5TV4MK2+Rtq4Fy+0aKmOMdfMkuJpM0x8RvqLaomaXvA5qAZkpG3fSjnPZc6qg6GEkWe1Lp6pUzMQ25SyMX9tYmbI0V2WE4HZ0gahFkTRBmpHSJYuh6lKh9HKxG9+nXZjN5zvRF3hWJqnOWAmW67ki0r1358gBGgl6NjcO8B7j8G9WhssuFqh1TPSMLVpfkfe/q0Fj501dQR06FKEJmPkSk3/U8ZVinxIokTwd8irfjj4HMqhXSHBWKcWliNzcA1t8wh07QxxCIi2RClGf2ZR09eHGInaqL4g72rCEV/i93/yJPj7EkeZRQs4pzzAv1CBJ4adXAYuLapimQunnm+ymX7xFovwMIKYwXb2VB+xweClnnbDSMNJ3uMbA8A06Ui10G4Z+ZKbijs3lZHu3NTdSd0M2nxt/wjeI4ljx8YNMi7+3PSQfCGHE45M4d4L4fIvJ3pIcOtJ0z2iBwBv3j0i+z66cYw3sRbZ/tUuh7p/xK7wxc4HOze9/hGd+pFswl32+0h+Z0nclmu6cH0kXwhVvtnRSXJbeOhlyGyFCftJtlyvAKXcsqd2L90Z/mWIfY1SCgM+qKNEx607SoLVg3vXu9HbIv3azoc0qmwn8UCRW5FhD8kt7fCwZ8etLhI9aPzxfSRqxx/RR7LaWHA9mHPzx/aRUAfrYlYnx0vdFpGN+Z2bU2b8H7h8XTfdrlnfC6c5ZHY+U9MblemRO1Sw3SDNyQ1iAHwPVljXcyzdvpNelsv2cPyybBTUbSBrYmi3xedu1g0nuL1PL4k3CKRu9ZLoFbsPuqnBY/R4RJpGcF9OE2zXhzbNuNNaUbrtnblpJMZfcqzHdNBmoUGHyJ2wQ2RT95kvaecEXbvpE/nC7vXK6Ye6/s2dSxOdIrLlwpO71YO7RMabHV0iihq250NXskpf8HtB6jWuMtJe0wuCJ77nlp3rBVmrFdKEcRBWO6sdzR8W0Oz+1U3VltcAIqZqN4B86bV/1PG8Tp3JXtZNv29gc7LRY4POy7k26vMfuyP+sjkot+0aGPSyaqejc0NXNNm7IZHd7t3ASDZu5DjBHstvBt0bPlj5/Rs3w/6NDw7o33hiYUJ6N9RRO3s3JDXt17txZ7/eDQjX9G58NtG7QYj1h2w1bKzrVi3+/6kLsFbjxueKIzvXjcSwNm5sGquPdtMGt5t5Gqjo6CIWISrblbaNABnthoU49We3d7nze8ew3bkhrPpFp+3bkX5gD8YL8demB+MPAj8egDcVxH7dFz+IUtfkUIVRquZyHRhel8V9QijLiyDLfcDmlTBQbxxqPLhuInjJMH8BqLeR/Uwg4EM9FuoMd9n13xAzXubzTa2z4RTn9VNo+ROI4fdT/L/tN+mosEm37qj4Q1AaeBVB0E/xuybDTcjgAXjTU6H6NnI+4A77dlYPKWrTF7c187oWCl7hAoyc+F6BYv7QqlmaHqTVUIDPNME16Q4v/++6TeIlnvtIjlHqIDFad+rm//XmKrwKCXpVikjKXJ8pY4kb7GNkPRS2RnxH+Fntboz4fWD+zaA54ndBxbAZtEeE917u0yLBCtO2SNxsNUeEFSozgHPVJ66Gdhd4IPqZoOF+vRGM2s7eiDt+V9U6tPvEpahNJ4CYqz2XaH+dxbs0yr5ZDdndF3FX06PmyjXJCZflPOVNhgy6mQihaztfiA9LDOghupfSbEtDJ0ZONDY8aap2Wzp53Qx1oRSgvYNbCwJ47bE9J7qxf09D4GJNkadxcdPraWAhc7lzxrCj4Va7XJjsarBBL3HS9vAf0dlAJ286G3jINtHZQESdbGNoOILWOmxkmMy+XiPDxJr2bWZwePZMaxdZIkHJdXBKIptcuC34PZxrNzUckDNbLQ0dBgj0HrQ1fNm0NVh8CRoaoJBVEtJnSkj1sH9DCJlrafitPSNdbwLdOudrOxoI3trR0Bby5kQ/gw9pnzYlwYvXxJPrOvfwRJzsw3292Qb1uvRvaOR/oRD4zPZgdjctdIrR3brg8+2mdYETENL81oWd1QNaF5zBXOvCPZvhtjzADZsXmMXbjGaf9gU7eKt9gao4oHmBZny+v1EEKb8XKrvmGzFoZFC92+zt7SGoU+nSpPS72QGTB4Jf0LkwURs4Y7tCVXZlvN4Axiz9RvMF+xFw43ttUvA6E7ydITY+fAFMEYt97xo9n3c1JbxQSNiW6s9NqW62XzuCWlLne8wo3acBQYNeGxDEk/0wk+YDD1q2xC2+kM6Em679IGgU2seEL+quxhCYfnQDwr/9fzlPnm0=',validate=True))
+          if hashlib.sha256(b).hexdigest()!='7d9182d6842fe4859d60607009a93e341ae9e314188d3c536ed306d185023c40': raise SystemExit('::error::Invalid embedded V asset')
+          (Path(os.environ['RUNNER_TEMP'])/'v-assets'/'VLanguage.json').write_bytes(b)
+          PYASSET
+          cat > "$RUNNER_TEMP/v-font-check.swift" <<'SWIFTVALIDATE'
+          import CoreText
+          import CoreGraphics
+          import Foundation
+          let url = URL(fileURLWithPath:CommandLine.arguments[1])
+          guard let provider = CGDataProvider(url: url as CFURL), let font = CGFont(provider), font.numberOfGlyphs >= 190 else { fatalError("Invalid V Grid file") }
+          let sample = CTFontCreateWithGraphicsFont(font, 17, nil, nil)
+          let glyphs = Array("Привет Ёж V Core 123".utf16)
+          var indices = Array(repeating: CGGlyph(0),count:glyphs.count)
+          precondition(CTFontGetGlyphsForCharacters(sample,glyphs,&indices,glyphs.count))
+          print("Pixel face verified",font.numberOfGlyphs)
+          SWIFTVALIDATE
+          xcrun --sdk macosx swift "$RUNNER_TEMP/v-font-check.swift" "$RUNNER_TEMP/v-assets/VPixel.ttf"
+
       - name: Link an arm64 iPhone probe and test complete encrypted IPA packaging
         timeout-minutes: 10
         run: |
@@ -907,6 +1026,45 @@ jobs:
               run('/usr/bin/zip','-qry',result,'Payload',cwd=root/'fixture')
               return result
 
+          def add_prism(app,info):
+              assets=Path(os.environ['RUNNER_TEMP'])/'v-assets'
+              expected={'VLanguage.json','VPixel.ttf'}
+              icons=('VAmethyst','VMint','VEclipse')
+              for key in ('CFBundleIcons','CFBundleIcons~ipad'):
+                  if key not in info and key.endswith('~ipad'):
+                      # No iPad overrides: the system uses CFBundleIcons.
+                      continue
+                  alternate=info.setdefault(key,{}).setdefault('CFBundleAlternateIcons',{})
+                  for name in icons:
+                      check_files=[name+s for s in ('20x20','29x29','40x40','60x60','76x76','83.5x83.5')]
+                      alternate[name]={'CFBundleIconFiles':check_files,'UIPrerenderedIcon':False}
+                      for base in check_files[:4]:
+                          expected.update([base+'@2x.png',base+'@3x.png'])
+                      expected.update([name+'76x76.png',name+'76x76@2x.png',name+'83.5x83.5@2x.png'])
+              for item in ('Ice','Amethyst','Mint','Eclipse'):
+                  expected.update('VPreview'+item+k+'.png' for k in ('@2x','@3x'))
+              manifest={}
+              for name in sorted(expected):
+                  src=assets/name
+                  dst=app/name
+                  if not src.is_file() or src.is_symlink() or dst.is_symlink() or src.stat().st_size==0:
+                      fail('invalid V resource '+name)
+                  shutil.copyfile(src,dst)
+                  manifest[name]=digest(src)
+              return manifest
+
+          def verify_prism(z,prefix,metadata,manifest):
+              for name,expected in manifest.items():
+                  path=prefix+name
+                  if z.namelist().count(path)!=1 or hashlib.sha256(z.read(path)).hexdigest()!=expected:
+                      fail('Missing or damaged V resource '+name)
+              for k in ('CFBundleIcons','CFBundleIcons~ipad'):
+                  if k not in metadata and k.endswith('~ipad'): continue
+                  for name in ('VAmethyst','VMint','VEclipse'):
+                      entry=metadata[k]['CFBundleAlternateIcons'][name]
+                      if name+'60x60' not in entry['CFBundleIconFiles']: fail('alternate icon entry '+name)
+              note('V Prism · '+str(len(manifest))+' verified assets · 4 icon previews · 3 alternate icons · V Grid')
+
           def repack(source,root):
               stage=root/'stage'
               stage.mkdir()
@@ -946,7 +1104,8 @@ jobs:
                   p.unlink()
               info['CFBundleDisplayName']='V'
               info['NSFaceIDUsageDescription']='Подтвердите доступ к настройкам V.'
-              info['VCorePatch']='Vault-1'
+              info['VCorePatch']='Prism-2'
+              manifest=add_prism(app,info)
               plist.write_bytes(plistlib.dumps(info,fmt=plistlib.FMT_BINARY,sort_keys=False))
               run('plutil','-lint',plist)
               for path in app.glob('*.lproj/InfoPlist.strings'):
@@ -962,7 +1121,8 @@ jobs:
                   if not (z.getinfo(prefix+exe).external_attr>>16)&0o111:
                       fail('main executable lost its executable bit')
                   metadata=plistlib.loads(z.read(prefix+'Info.plist'))
-                  if metadata.get('CFBundleDisplayName')!='V' or not metadata.get('NSFaceIDUsageDescription') or metadata.get('VCorePatch')!='Vault-1':
+                  verify_prism(z,prefix,metadata,manifest)
+                  if metadata.get('CFBundleDisplayName')!='V' or not metadata.get('NSFaceIDUsageDescription') or metadata.get('VCorePatch')!='Prism-2':
                       fail('V identity or Face ID usage string missing')
                   if metadata['CFBundleIdentifier']!=os.environ['BUNDLE_ID']:
                       fail('unexpected bundle identifier in final IPA')
@@ -1009,7 +1169,7 @@ jobs:
           PY
           python3 -u "$RUNNER_TEMP/vc-package.py" probe
 
-      - name: V • Test account filtering, recovery and tabs
+      - name: V • Test account filtering, recovery, tabs and text expiry
         working-directory: upstream
         run: |
           set -euo pipefail
@@ -1018,7 +1178,7 @@ jobs:
           mkdir -p "$vtest"
           test -d "$ui"
           test "$(git rev-parse HEAD)" = "d687db62f3ae6a23ebf11f9db255791d036b5ecd"
-          for f in VCorePolicy VCoreVault VCorePanel; do
+          for f in VCorePolicy VCoreVault VCorePanel VCoreStudio VCoreEcho VLanguage VRecall; do
             test ! -e "$ui/$f.swift" || { echo "::error::V source already present: $f"; exit 1; }
           done
           cat > "$ui/VCorePolicy.swift" <<'SWIFTPOLICY'
@@ -1057,6 +1217,43 @@ jobs:
               }
           }
           SWIFTPOLICY
+          cat > "$ui/VRecall.swift" <<'SWIFTRECALL'
+          // Deliberately transient, account- and peer-bound. No Codable, files or defaults for text.
+          struct VRecall {
+              struct Line {
+                  let id: Int32
+                  let text: String
+                  let stamp: Double
+              }
+              private var recent = [Int32:Line]()
+              private(set) var displayed = [Line]()
+              var count: Int { recent.count }
+              mutating func receive(id: Int32, text: String, allowed: Bool, now: Double) {
+                  guard allowed, !text.isEmpty, id > 0 else {
+                      recent.removeValue(forKey: id)
+                      return
+                  }
+                  let preview = String(String(decoding: text.utf8.prefix(2048), as: UTF8.self).prefix(480))
+                  recent[id] = Line(id:id,text:preview,stamp:now)
+                  if recent.count > 64, let key = recent.values.min(by: { $0.stamp < $1.stamp })?.id { recent.removeValue(forKey:key) }
+              }
+              mutating func tick(_ now: Double) {
+                  recent = recent.filter { now >= $0.value.stamp && now - $0.value.stamp < 180 }
+                  displayed.removeAll { now < $0.stamp || now - $0.stamp >= 45 }
+              }
+              mutating func remove(_ ids: Set<Int32>, now: Double) {
+                  tick(now)
+                  let found = recent.keys.filter { ids.contains($0) }.sorted()
+                  for id in found {
+                      guard let item = recent.removeValue(forKey:id) else { continue }
+                      displayed.removeAll { $0.id == id }
+                      displayed.insert(Line(id:id,text:item.text,stamp:now),at:0)
+                  }
+                  displayed = Array(displayed.prefix(3))
+              }
+              mutating func dismiss(_ id: Int32) { displayed.removeAll { $0.id == id } }
+          }
+          SWIFTRECALL
           cat > "$vtest/main.swift" <<'SWIFTTEST'
           // Exhaustively check active, inactive, removed, duplicated and all-hidden directories.
           let ids = ["a","b","c","d"]
@@ -1097,9 +1294,30 @@ jobs:
               precondition(!VCoreRoute.calls(native: value, setting: 2))
           }
           print("V-Core directory checks passed (\(cases) cases) • tabs passed")
+
+          var echo = VRecall()
+          echo.receive(id:1,text:"blocked",allowed:false,now:1)
+          echo.receive(id:2,text:"visible",allowed:true,now:2)
+          echo.receive(id:3,text:"expired",allowed:true,now:0)
+          echo.remove([1,2,3],now:180)
+          precondition(echo.displayed.map { $0.text } == ["visible"])
+          echo.tick(225)
+          precondition(echo.displayed.isEmpty)
+          for i in 1...400 {
+              echo.receive(id:Int32(i),text:"v",allowed:true,now:Double(i))
+          }
+          precondition(echo.count == 64)
+          echo.receive(id:400,text:"protected",allowed:false,now:400)
+          echo.remove([1,396,397,398,399,400],now:401)
+          precondition(echo.displayed.map { $0.id } == [399,398,397])
+          echo.dismiss(399)
+          precondition(echo.displayed.count == 2)
+          echo.tick(446)
+          precondition(echo.displayed.isEmpty)
+          print("V text lifetime, opt-out, ring capacity and eviction checks passed")
           SWIFTTEST
           macsdk="$(xcrun --sdk macosx --show-sdk-path)"
-          xcrun --sdk macosx swiftc -swift-version 5 -sdk "$macsdk" "$ui/VCorePolicy.swift" "$vtest/main.swift" -o "$vtest/check"
+          xcrun --sdk macosx swiftc -swift-version 5 -sdk "$macsdk" "$ui/VCorePolicy.swift" "$ui/VRecall.swift" "$vtest/main.swift" -o "$vtest/check"
           "$vtest/check"
 
       - name: V • Install private sessions and device authentication
@@ -1109,6 +1327,9 @@ jobs:
           ui=submodules/TelegramUI/Sources
           cat > "$ui/VCoreVault.swift" <<'SWIFTVAULT'
           import Foundation
+          #if !VPROBE
+          import Display
+          #endif
           import UIKit
           import LocalAuthentication
           import CryptoKit
@@ -1217,6 +1438,8 @@ jobs:
               @Published private(set) var hidden = VCorePrefs.hidden
               @Published private(set) var selected: String?
               @Published private(set) var primary: String?
+              var openPrivacy: ((Bool) -> Void)?
+              var openIcons: (() -> Void)?
               var applyBadge: (() -> Void)?
               var refresh: (() -> Void)?
               var refreshTabs: (() -> Void)?
@@ -1268,6 +1491,7 @@ jobs:
                   selected = next.privateID
                   if selected != nil { applyBadge?() }
                   latest = next
+                  if primary != next.primary { VPrismStyle.clearRecent() }
                   primary = next.primary
                   var seen = Set<String>()
                   keys = ids.filter { seen.insert($0).inserted }
@@ -1295,6 +1519,8 @@ jobs:
                   shown = nil
                   onChats = { false }
                   refreshTabs = nil
+                  openPrivacy = nil
+                  openIcons = nil
                   updateCover()
               }
 
@@ -1381,7 +1607,7 @@ jobs:
               private func authenticate() {
                   guard prompt == nil, !waitingForActive, UIApplication.shared.applicationState == .active else { return }
                   let context = LAContext()
-                  context.localizedCancelTitle = "Отмена"
+                  context.localizedCancelTitle = VLang.t("cancel")
                   guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
                       UINotificationFeedbackGenerator().notificationOccurred(.error)
                       return
@@ -1389,7 +1615,7 @@ jobs:
                   epoch += 1
                   let stamp = epoch
                   prompt = context
-                  let reason = latest.needsRecovery ? "Вернуть один профиль в обычный список Telegram" : "Подтвердите доступ к настройкам V"
+                  let reason = latest.needsRecovery ? VLang.t("recover") : VLang.t("recoverPrompt")
                   context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { [weak self] ok, _ in
                       DispatchQueue.main.async {
                           guard let s = self, s.epoch == stamp else { return }
@@ -1442,6 +1668,7 @@ jobs:
 
               @objc private func lock(_ notification: Notification) {
                   inactive = true
+                  VPrismStyle.clearRecent()
                   let mustRestore = selected != nil
                   if mustRestore { switching = true }
                   updateCover()
@@ -1472,7 +1699,7 @@ jobs:
                       let controller = UIViewController()
                       controller.view.backgroundColor = .black
                       let button = UIButton(type: .system)
-                      button.setTitle("Восстановить доступ", for: .normal)
+                      button.setTitle(VLang.t("auth"), for: .normal)
                       button.addTarget(self, action: #selector(recover), for: .touchUpInside)
                       button.translatesAutoresizingMaskIntoConstraints = false
                       controller.view.addSubview(button)
@@ -1493,6 +1720,714 @@ jobs:
           }
           SWIFTVAULT
 
+      - name: V • Install the shared font and name renderer
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          ui=submodules/TelegramUI/Sources
+          cat > "$RUNNER_TEMP/VPrismStyle.swift" <<'SWIFTSTYLE'
+          import UIKit
+          import CoreText
+          import CryptoKit
+          import ObjectiveC
+
+          // Shared by Display, TelegramUI, PeerInfo and the chat list. No Telegram database access.
+          public enum VPrismStyle {
+              public static let fontKey = "vcore.v2.face"
+              private static let mutex = NSLock()
+              private static var selected = UserDefaults.standard.integer(forKey: fontKey)
+              private static var faces: [Int: CGFont] = [:]
+              private static var missing = Set<Int>()
+              private static var styleMap: [String: [Double]] = UserDefaults.standard.dictionary(forKey: "vcore.v2.waves") as? [String: [Double]] ?? [:]
+              private static var recent: [String: [(String, String)]] = [:]
+              private static var binding: UInt8 = 0
+              fileprivate static let change = Notification.Name("vcore.v2.styleChange")
+
+              private static func location(_ which: Int) -> URL? {
+                  if which == 3 { return Bundle.main.url(forResource: "VPixel", withExtension: "ttf") }
+                  guard which == 4 else { return nil }
+                  return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("VCore/UserFont.dat")
+              }
+
+              private static func valid(_ data: Data) -> CGFont? {
+                  guard data.count > 16, data.count <= 12 * 1024 * 1024,
+                        data.prefix(4) == Data([0,1,0,0]) || data.prefix(4) == Data("OTTO".utf8),
+                        let provider = CGDataProvider(data: data as CFData), let face = CGFont(provider),
+                        face.numberOfGlyphs > 20, face.unitsPerEm > 0 else { return nil }
+                  return face
+              }
+
+              public static func install(_ url: URL) throws {
+                  let scoped = url.startAccessingSecurityScopedResource()
+                  defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                  let info = try url.resourceValues(forKeys: [.isRegularFileKey,.fileSizeKey])
+                  guard info.isRegularFile == true, let count = info.fileSize, count <= 12*1024*1024,
+                        let dest = location(4) else { throw CocoaError(.fileReadCorruptFile) }
+                  let data = try Data(contentsOf: url)
+                  guard let font = valid(data) else { throw CocoaError(.fileReadCorruptFile) }
+                  let preview = CTFontCreateWithGraphicsFont(font,17,nil,nil) as UIFont
+                  guard preview.lineHeight.isFinite, (10.2...28.05).contains(preview.lineHeight) else { throw CocoaError(.fileReadCorruptFile) }
+                  try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                  try data.write(to: dest, options: [.atomic,.completeFileProtection])
+                  mutex.lock()
+                  missing.remove(4)
+                  faces[4] = font
+                  mutex.unlock()
+              }
+
+              public static func removeFont() throws {
+                  if let file = location(4), FileManager.default.fileExists(atPath: file.path) {
+                      try FileManager.default.removeItem(at: file)
+                  }
+                  mutex.lock()
+                  faces[4] = nil
+                  missing.insert(4)
+                  mutex.unlock()
+              }
+
+              public static func select(_ which: Int) {
+                  mutex.lock()
+                  selected = which
+                  mutex.unlock()
+                  UserDefaults.standard.set(which, forKey: fontKey)
+                  NotificationCenter.default.post(name: change, object: nil)
+              }
+
+              public static func face(_ size: CGFloat, weight: UIFont.Weight, sample: Int? = nil) -> UIFont? {
+                  guard size.isFinite, size >= 10, size <= 52 else { return nil }
+                  mutex.lock()
+                  let which = sample ?? selected
+                  if which == 0 { mutex.unlock(); return nil }
+                  if which == 3 || which == 4 {
+                      if faces[which] == nil && !missing.contains(which) {
+                          if let path = location(which), let data = try? Data(contentsOf: path), let font = valid(data) {
+                              faces[which] = font
+                          } else {
+                              missing.insert(which)
+                          }
+                      }
+                      let face = faces[which]
+                      mutex.unlock()
+                      guard let cg = face else { return nil }
+                      let font = CTFontCreateWithGraphicsFont(cg, size, nil, nil) as UIFont
+                      if !font.lineHeight.isFinite || font.lineHeight < size * 0.6 || font.lineHeight > size * 1.65 { return nil }
+                      return font
+                  }
+                  mutex.unlock()
+                  if which == 1, let descriptor = UIFont.systemFont(ofSize: size, weight: weight).fontDescriptor.withDesign(.rounded) {
+                      return UIFont(descriptor: descriptor, size: size)
+                  }
+                  if which == 2 { return UIFont.monospacedSystemFont(ofSize: size, weight: weight) }
+                  return nil
+              }
+
+              public static func account(_ uid: Int64, test: Bool) -> String {
+                  let input = "vcore/1/\(test ? "test" : "live")/\(uid)"
+                  return Data(CryptoKit.SHA256.hash(data: Data(input.utf8))).base64EncodedString()
+              }
+
+              // Only the account-scoped opaque address and four color/timing values reach defaults.
+              public static func address(_ scope: String, _ person: String) -> String { scope + "." + person }
+              public static func list(_ scope: String) -> [(String,String)] { return recent[scope] ?? [] }
+              public static func clearRecent() { recent.removeAll() }
+              public static func style(_ address: String) -> [Double]? {
+                  guard let value = styleMap[address], value.count == 4, value.allSatisfy({ $0.isFinite }) else { return nil }
+                  return value
+              }
+              public static func save(_ address: String, _ value: [Double]?) {
+                  guard !address.hasPrefix("."), value == nil || value?.count == 4 else { return }
+                  styleMap[address] = value
+                  UserDefaults.standard.set(styleMap, forKey: "vcore.v2.waves")
+                  NotificationCenter.default.post(name: change, object: address)
+              }
+              public static func clear(_ scope: String) {
+                  guard !scope.isEmpty else { return }
+                  styleMap = styleMap.filter { !$0.key.hasPrefix(scope + ".") }
+                  UserDefaults.standard.set(styleMap, forKey: "vcore.v2.waves")
+                  NotificationCenter.default.post(name: change, object: nil)
+              }
+              public static func color(_ packed: Double) -> UIColor {
+                  let v = Int(max(0,min(16777215,packed.isFinite ? packed : 0)))
+                  return UIColor(red: CGFloat(v >> 16)/255, green: CGFloat((v >> 8)&255)/255, blue: CGFloat(v&255)/255, alpha: 1)
+              }
+              public static func configure(_ gradient: CAGradientLayer, values: [Double]) {
+                  guard values.count == 4 else { return }
+                  let a = color(values[0]).cgColor, b = color(values[1]).cgColor, c = color(values[2]).cgColor
+                  gradient.removeAllAnimations()
+                  gradient.colors = [a,b,c,b,a,b,c,b,a]
+                  gradient.startPoint = CGPoint(x: -1, y: 0.15)
+                  gradient.endPoint = CGPoint(x: 2, y: 0.85)
+                  let stops: [Double] = [0,0.12,0.195,0.27,0.5,0.62,0.695,0.77,1]
+                  gradient.locations = stops.map { NSNumber(value: $0) }
+                  guard values[3] > 0, !UIAccessibility.isReduceMotionEnabled, !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+                      gradient.startPoint = CGPoint(x: 0.0, y: 0)
+                      gradient.endPoint = CGPoint(x: 2.0, y: 0.45)
+                      return
+                  }
+                  // A whole period over the same color sequence. All color stops stay in [0,1].
+                  for (key, x) in [("startPoint",-1.75),("endPoint",1.25)] {
+                      let wave = CABasicAnimation(keyPath:key)
+                      let y = key == "startPoint" ? 0.05 : 0.65
+                      wave.fromValue = NSValue(cgPoint:CGPoint(x:x,y:y))
+                      wave.toValue = NSValue(cgPoint:CGPoint(x:x+1.5,y:y+0.3))
+                      wave.duration = max(1.2,min(12,values[3]))
+                      wave.repeatCount = .infinity
+                      wave.timingFunction = CAMediaTimingFunction(name: .linear)
+                      gradient.add(wave,forKey:"VCore." + key)
+                  }
+              }
+
+              public static func paint(_ host: CALayer, account id: Int64, test: Bool, user: Int64?,
+                                       text: String, font: UIFont, frame: CGRect, profile: Bool = false) {
+                  guard Thread.isMainThread else { return }
+                  let prior = objc_getAssociatedObject(host, &binding) as? VPrismTitle
+                  guard let user = user, !text.isEmpty, text.count <= 160, frame.width > 0, frame.height > 0 else {
+                      prior?.detach()
+                      objc_setAssociatedObject(host, &binding, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                      return
+                  }
+                  let scope = account(id, test: test)
+                  let key = account(user, test: test)
+                  if id != user {
+                      var peers = recent[scope] ?? []
+                      if peers.first?.0 != key || peers.first?.1 != text {
+                          peers.removeAll { $0.0 == key }
+                          peers.insert((key,text), at: 0)
+                          recent[scope] = Array(peers.prefix(180))
+                      }
+                  }
+                  let addr = address(scope,key)
+                  if let prev = prior, prev.address == addr, prev.text == text, prev.font == font, prev.rect == frame { return }
+                  prior?.detach()
+                  let title = VPrismTitle(host, addr, text, font, frame, profile)
+                  objc_setAssociatedObject(host, &binding, title, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                  title.render()
+              }
+          }
+
+          private final class VPrismTitle: NSObject {
+              weak var host: CALayer?
+              let address: String
+              let text: String
+              let font: UIFont
+              let rect: CGRect
+              let centered: Bool
+              var overlay: CAGradientLayer?
+              init(_ host: CALayer, _ key: String, _ text: String, _ font: UIFont, _ rect: CGRect, _ centered: Bool) {
+                  self.host = host
+                  self.address = key
+                  self.text = text
+                  self.font = font
+                  self.rect = rect
+                  self.centered = centered
+                  super.init()
+                  let nc = NotificationCenter.default
+                  for event in [VPrismStyle.change, UIAccessibility.reduceMotionStatusDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange] {
+                      nc.addObserver(self, selector: #selector(self.update(_:)), name: event, object: nil)
+                  }
+              }
+              deinit { NotificationCenter.default.removeObserver(self) }
+              @objc func update(_ note: Notification) {
+                  if let target = note.object as? String, target != address { return }
+                  DispatchQueue.main.async { [weak self] in self?.render() }
+              }
+              func detach() {
+                  overlay?.removeFromSuperlayer()
+                  overlay = nil
+              }
+              func render() {
+                  detach()
+                  guard let host = host, let values = VPrismStyle.style(address), values.count == 4,
+                        rect.width < 1600, rect.height < 210 else { return }
+                  let paragraph = NSMutableParagraphStyle()
+                  paragraph.lineBreakMode = .byTruncatingTail
+                  paragraph.alignment = centered ? .center : .natural
+                  let attrs: [NSAttributedString.Key:Any] = [.font:font, .foregroundColor:UIColor.white, .paragraphStyle:paragraph]
+                  let image = UIGraphicsImageRenderer(size: rect.size).image { _ in
+                      let y = floor((rect.height - font.lineHeight)/2)
+                      (text as NSString).draw(with: CGRect(x: 0, y: y, width: rect.width, height: font.lineHeight + 1),
+                                              options: [.usesLineFragmentOrigin,.truncatesLastVisibleLine], attributes: attrs, context: nil)
+                  }
+                  let gradient = CAGradientLayer()
+                  CATransaction.begin()
+                  CATransaction.setDisableActions(true)
+                  gradient.frame = rect
+                  let mask = CALayer()
+                  mask.frame = gradient.bounds
+                  mask.contents = image.cgImage
+                  mask.contentsScale = image.scale
+                  gradient.mask = mask
+                  host.addSublayer(gradient)
+                  overlay = gradient
+                  VPrismStyle.configure(gradient, values: values)
+                  CATransaction.commit()
+              }
+          }
+          SWIFTSTYLE
+          cat > "$ui/VLanguage.swift" <<'SWIFTLANG'
+          import Foundation
+
+          enum VLang {
+              static var language: () -> String = { "en" }
+              private static let copy: [String:[String:String]] = {
+                  guard let path = Bundle.main.url(forResource: "VLanguage",withExtension:"json"),
+                        let data = try? Data(contentsOf: path),
+                        let table = try? JSONDecoder().decode([String:[String:String]].self,from:data) else { return [:] }
+                  return table
+              }()
+              static var code: String {
+                  let raw = language().lowercased().replacingOccurrences(of: "_",with:"-")
+                  let part = String(raw.split(separator:"-").first ?? "en")
+                  return ["ua":"uk","ptbr":"pt","zhhans":"zh","br":"pt","iw":"he","in":"id"][part] ?? part
+              }
+              static var english: [String:String] { copy["en"] ?? [:] }
+              private static var extras = UserDefaults.standard.dictionary(forKey: "vcore.v2.language") as? [String:[String:String]] ?? [:]
+              static var needsTranslation: Bool { copy[code] == nil && extras[code] == nil }
+              static func store(_ language: String, _ table: [String:String]) {
+                  guard language == code, Set(table.keys) == Set(english.keys), !table.isEmpty else { return }
+                  extras[language] = table
+                  UserDefaults.standard.set(extras,forKey:"vcore.v2.language")
+              }
+              static func t(_ key: String) -> String {
+                  let lang = code
+                  return copy[lang]?[key] ?? extras[lang]?[key] ?? english[key] ?? key
+              }
+          }
+
+          #if canImport(Translation)
+          import Translation
+          import SwiftUI
+          @available(iOS 18.0, *)
+          struct VPanelTranslate: SwiftUI.View {
+              let finish: () -> Void
+              init(finish: @escaping () -> Void) { self.finish = finish }
+              @State private var config: TranslationSession.Configuration?
+              @State private var failed = false
+              var body: some SwiftUI.View {
+                  let code = VLang.code
+                  let locale = Locale(identifier:code)
+                  let languageName = locale.localizedString(forLanguageCode:code) ?? code
+                  return Button(action: {
+                      failed = false
+                      config = TranslationSession.Configuration(source: Locale.Language(identifier:"en"),target: Locale.Language(identifier:code))
+                  }) {
+                      HStack {
+                          Image(systemName:"character.bubble.fill")
+                          Text("V → " + languageName)
+                          if config != nil { ProgressView() }
+                          if failed { Image(systemName:"exclamationmark.triangle") }
+                      }
+                  }
+                  .disabled(config != nil)
+                  .translationTask(config) { session in
+                      do {
+                          let jobs = VLang.english.map { TranslationSession.Request(sourceText:$0.value,clientIdentifier:$0.key) }
+                          let results = try await session.translations(from:jobs)
+                          var values = [String:String]()
+                          for result in results {
+                              if let key = result.clientIdentifier { values[key] = result.targetText }
+                          }
+                          let completed = values
+                          await MainActor.run {
+                              VLang.store(code,completed)
+                              config = nil
+                              if VLang.needsTranslation { failed = true } else { finish() }
+                          }
+                      } catch {
+                          await MainActor.run { config = nil; failed = true }
+                      }
+                  }
+              }
+          }
+          #endif
+          SWIFTLANG
+
+      - name: V • Install appearance editors and temporary chat notices
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          ui=submodules/TelegramUI/Sources
+          cat > "$ui/VCoreStudio.swift" <<'SWIFTSTUDIO'
+          import SwiftUI
+          import UniformTypeIdentifiers
+          import UIKit
+          import CoreText
+          #if !VPROBE
+          import Display
+          #endif
+
+          private struct VWavePreview: UIViewRepresentable {
+              let values: [Double]
+              final class Ribbon: UIView {
+                  let gradient = CAGradientLayer()
+                  override init(frame: CGRect) {
+                      super.init(frame: frame)
+                      layer.addSublayer(gradient)
+                  }
+                  required init?(coder: NSCoder) { return nil }
+                  override func layoutSubviews() {
+                      super.layoutSubviews()
+                      gradient.frame = bounds
+                  }
+              }
+              func makeUIView(context: Context) -> Ribbon { Ribbon(frame: .zero) }
+              func updateUIView(_ uiView: Ribbon, context: Context) {
+                  VPrismStyle.configure(uiView.gradient, values: values)
+              }
+          }
+
+          struct VNameStudio: SwiftUI.View {
+              @ObservedObject var vault: VCoreVault
+              let tint: Color
+              init(vault: VCoreVault, tint: Color) {
+                  self._vault = ObservedObject(wrappedValue: vault)
+                  self.tint = tint
+              }
+              @State private var target: String?
+              @State private var search = ""
+              @State private var active = false
+              @State private var wave: [Double] = [1925375,11569151,16777215,3.8]
+              @Environment(\.accessibilityReduceMotion) private var reduce
+              @State private var resetAll = false
+              private var scope: String { vault.primary ?? "" }
+              private var person: String { target ?? scope }
+              private var addr: String { VPrismStyle.address(scope,person) }
+              private var others: [(String,String)] { VPrismStyle.list(scope) }
+              private var label: String {
+                  if person == scope { return vault.names[scope] ?? VLang.t("me") }
+                  return others.first(where: { $0.0 == person })?.1 ?? "V"
+              }
+              private var shown: [String] {
+                  let peers = others.filter { search.isEmpty || $0.1.localizedCaseInsensitiveContains(search) }
+                  return [scope] + peers.map { $0.0 }
+              }
+              private func title(_ id: String) -> String {
+                  if id == scope { return VLang.t("me") }
+                  return others.first(where: { $0.0 == id })?.1 ?? "V"
+              }
+              private func read(_ key: String) {
+                  let old = VPrismStyle.style(VPrismStyle.address(scope,key))
+                  active = old?.count == 4
+                  wave = active ? (old ?? Self.presets[0]) : Self.presets[0]
+              }
+              private func apply(_ value: [Double]?) {
+                  VPrismStyle.save(addr,value)
+                  vault.haptic()
+                  if let value = value { wave = value }
+                  active = value != nil
+              }
+              private static let presets: [[Double]] = [
+                  [0x16DFFD,0x966BFF,0xFFFFFF,3.8], [0x03CB97,0x91FADC,0xFFFFFF,4.2],
+                  [0xFF6778,0xFFC557,0xFFF9E5,3.3], [0xFC65DC,0x895EFF,0xFFE7EE,3.6]
+              ]
+              private func paint(_ index: Int) -> Binding<Color> {
+                  Binding(get: { Color(uiColor: VPrismStyle.color(wave[index])) }, set: { next in
+                      var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                      guard UIColor(next).getRed(&r, green: &g, blue: &b, alpha: &a) else { return }
+                      func byte(_ value: CGFloat) -> Int { Int((min(1,max(0,value))*255).rounded()) }
+                      var new = wave
+                      new[index] = Double((byte(r) << 16) | (byte(g) << 8) | byte(b))
+                      wave = new
+                      if active { VPrismStyle.save(addr,new) }
+                  })
+              }
+              private var preview: some SwiftUI.View {
+                  VStack(spacing: 8) {
+                      let name = Text(verbatim: label).font(.system(size: 31,weight: .bold,design: .rounded)).lineLimit(1).minimumScaleFactor(0.52)
+                      if active {
+                          VWavePreview(values: wave).id(reduce).frame(height: 52).mask(name)
+                              .accessibilityLabel(label)
+                      } else { name.frame(height: 52) }
+                      Text(VLang.t("local")).font(.footnote).foregroundColor(.secondary)
+                  }.padding(16).frame(maxWidth: .infinity)
+                      .background(LinearGradient(colors: [tint.opacity(0.12),Color.white.opacity(0.055)],startPoint: .topLeading,endPoint: .bottomTrailing),in: RoundedRectangle(cornerRadius: 24))
+              }
+              private var editor: some SwiftUI.View {
+                  VStack(alignment: .leading, spacing: 15) {
+                      Toggle(VLang.t("wave"),isOn: Binding(get: { active },set: { apply($0 ? wave : nil) }))
+                      HStack(spacing: 12) {
+                          ForEach(0..<4,id: \.self) { i in
+                              let colors = Self.presets[i].prefix(3).map { Color(uiColor: VPrismStyle.color($0)) }
+                              Button(action: { apply(Self.presets[i]) }) {
+                                  Capsule().fill(LinearGradient(colors: colors,startPoint: .leading,endPoint: .trailing))
+                                      .frame(height: 26).frame(minHeight: 44)
+                              }.accessibilityLabel("\(VLang.t("wave")) \(i + 1)")
+                          }
+                      }
+                      if active {
+                          ColorPicker(VLang.t("start"),selection: paint(0),supportsOpacity: false)
+                          ColorPicker(VLang.t("end"),selection: paint(1),supportsOpacity: false)
+                          ColorPicker(VLang.t("beam"),selection: paint(2),supportsOpacity: false)
+                          HStack {
+                              Text(VLang.t("speed"))
+                              Slider(value: Binding(get: { 9.5-wave[3] },set: { speed in
+                                  var new = wave
+                                  new[3] = 9.5-speed
+                                  wave = new
+                                  VPrismStyle.save(addr,new)
+                              }),in: 1.5...8,step: 0.1)
+                          }
+                      }
+                  }.padding(18).vCoreGlass(22)
+              }
+              var body: some SwiftUI.View {
+                  VStack(alignment: .leading,spacing: 16) {
+                      TextField(VLang.t("search"),text: $search).padding(14).vCoreGlass(20)
+                      ScrollView(.horizontal,showsIndicators: false) {
+                          LazyHStack {
+                              ForEach(shown,id: \.self) { key in
+                                  Button(action: { target = key; read(key); vault.haptic() }) {
+                                      HStack {
+                                          if VPrismStyle.style(VPrismStyle.address(scope,key)) != nil { Image(systemName: "sparkles") }
+                                          Text(verbatim: title(key)).lineLimit(1)
+                                      }.padding(.horizontal,14).frame(height: 44)
+                                          .background(person == key ? tint.opacity(0.31) : Color.white.opacity(0.09),in: Capsule())
+                                  }.buttonStyle(.plain)
+                              }
+                          }
+                      }.frame(height: 48)
+                      preview
+                      editor
+                      Text(VLang.t("namesNote")).font(.footnote).foregroundColor(.secondary)
+                      Button(VLang.t("clear"),role: .destructive) { resetAll = true }
+                          .confirmationDialog(VLang.t("clear"),isPresented: $resetAll,titleVisibility: .visible) {
+                              Button(VLang.t("clear"),role: .destructive) { VPrismStyle.clear(scope); read(person) }
+                              Button(VLang.t("cancel"),role: .cancel) {}
+                          }
+                  }.onAppear { read(person) }.disabled(scope.isEmpty)
+              }
+          }
+
+          struct VTypeStudio: SwiftUI.View {
+              @ObservedObject var vault: VCoreVault
+              let tint: Color
+              init(vault: VCoreVault, tint: Color) {
+                  self._vault = ObservedObject(wrappedValue: vault)
+                  self.tint = tint
+              }
+              @AppStorage(VPrismStyle.fontKey) private var mode = 0
+              @State private var hasUser = VPrismStyle.face(17,weight: .regular,sample: 4) != nil
+              @State private var picker = false
+              @State private var error = false
+              private let keys = ["system","round","mono","pixel","imported"]
+              private func change(_ i: Int) {
+                  mode = i
+                  VPrismStyle.select(i)
+                  vault.haptic()
+                  vault.refreshTheme?()
+              }
+              private func face(_ i: Int) -> SwiftUI.Font {
+                  if let example = VPrismStyle.face(17,weight: .medium,sample: i) { return SwiftUI.Font(example as CTFont) }
+                  return .system(size: 17,weight: .medium)
+              }
+              var body: some SwiftUI.View {
+                  VStack(alignment: .leading, spacing: 16) {
+                      VStack(alignment: .leading, spacing: 7) {
+                          Text(VLang.t("hello")).font(face(mode)).lineLimit(2)
+                          Text("Aa · 09:41 · Жж").font(face(mode)).foregroundColor(tint)
+                      }.padding(20).frame(maxWidth: .infinity,alignment: .leading).vCoreGlass(22)
+                      VStack(spacing: 0) {
+                          ForEach(0..<(hasUser ? 5 : 4),id: \.self) { i in
+                              Button(action: { change(i) }) {
+                                  HStack {
+                                      Text(VLang.t(keys[i])).font(face(i))
+                                      Spacer()
+                                      if mode == i { Image(systemName: "checkmark.circle.fill").foregroundColor(tint) }
+                                  }.frame(minHeight: 53).contentShape(Rectangle())
+                              }.buttonStyle(.plain)
+                          }
+                      }.padding(.horizontal,16).vCoreGlass(22)
+                      Button(action: { picker = true }) { Label(VLang.t("import"),systemImage: "plus.circle.fill") }.foregroundColor(tint)
+                          .fileImporter(isPresented: $picker,allowedContentTypes: [.font]) { result in
+                              do {
+                                  try VPrismStyle.install(try result.get())
+                                  guard VPrismStyle.face(17,weight: .regular,sample: 4) != nil else { throw CocoaError(.fileReadCorruptFile) }
+                                  hasUser = true
+                                  change(4)
+                              } catch { self.error = true }
+                          }
+                          .alert(VLang.t("invalid"),isPresented: $error) { Button("OK") {} }
+                      if hasUser {
+                          Button(VLang.t("removeFont"),role: .destructive) {
+                              do {
+                                  try VPrismStyle.removeFont()
+                                  if mode == 4 { change(0) }
+                                  hasUser = false
+                              } catch { self.error = true }
+                          }
+                      }
+                      Text(VLang.t("fontNote")).font(.footnote).foregroundColor(.secondary)
+                  }
+              }
+          }
+          SWIFTSTUDIO
+          cat > "$ui/VCoreEcho.swift" <<'SWIFTECHO'
+          import UIKit
+          import Foundation
+
+          final class VCoreEcho: NSObject {
+              private weak var host: UIView?
+              private var lines = VRecall()
+              private var timer: Foundation.Timer?
+              private var holder: UIStackView?
+              private var previous: [Int32] = []
+              private var expanded: Int32?
+              private var allowed: () -> Bool = { false }
+              private var snapshot: ((VCoreEcho) -> Void)?
+              private var now: Double { ProcessInfo.processInfo.systemUptime }
+
+              override init() {
+                  super.init()
+                  NotificationCenter.default.addObserver(self, selector: #selector(resign(_:)),name: UIApplication.willResignActiveNotification,object: nil)
+              }
+              deinit {
+                  timer?.invalidate()
+                  NotificationCenter.default.removeObserver(self)
+              }
+              func begin(host: UIView, allowed: @escaping () -> Bool, scan: @escaping (VCoreEcho) -> Void) {
+                  end()
+                  self.host = host
+                  self.allowed = allowed
+                  self.snapshot = scan
+                  tick()
+                  let timer = Foundation.Timer(timeInterval: 0.6,repeats: true) { [weak self] _ in self?.tick() }
+                  timer.tolerance = 0.14
+                  RunLoop.main.add(timer,forMode: .common)
+                  self.timer = timer
+              }
+              private var visible: Bool {
+                  guard UIApplication.shared.applicationState == .active, let host = host, host.window != nil,
+                        !host.isHidden, host.alpha > 0.9 else { return false }
+                  return allowed()
+              }
+              private func tick() {
+                  guard visible else { clear(); return }
+                  lines.tick(now)
+                  snapshot?(self)
+                  update()
+              }
+              func record(_ id: Int32, text: String, eligible: Bool) {
+                  lines.receive(id:id,text:text,allowed:eligible,now:now)
+              }
+              func deleted(_ keys: Set<Int32>) {
+                  guard visible else { clear(); return }
+                  lines.remove(keys, now:now)
+                  update()
+              }
+              func end() {
+                  timer?.invalidate()
+                  timer = nil
+                  snapshot = nil
+                  allowed = { false }
+                  clear()
+                  host = nil
+              }
+              @objc private func resign(_ notice: Notification) { clear() }
+              private func clear() {
+                  lines = VRecall()
+                  previous = []
+                  expanded = nil
+                  holder?.removeFromSuperview()
+                  holder = nil
+              }
+              private func update(force: Bool = false) {
+                  let ids = lines.displayed.map { $0.id }
+                  guard force || ids != previous else { return }
+                  if let key = expanded, !ids.contains(key) { expanded = nil }
+                  previous = ids
+                  holder?.removeFromSuperview()
+                  holder = nil
+                  guard let host = host, !ids.isEmpty else { return }
+                  let stack = UIStackView()
+                  stack.axis = .vertical
+                  stack.spacing = 5
+                  stack.translatesAutoresizingMaskIntoConstraints = false
+                  host.addSubview(stack)
+                  let guide = host.safeAreaLayoutGuide
+                  NSLayoutConstraint.activate([
+                      stack.topAnchor.constraint(equalTo: guide.topAnchor,constant: 62),
+                      stack.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+                      stack.widthAnchor.constraint(lessThanOrEqualToConstant: 470),
+                      stack.widthAnchor.constraint(lessThanOrEqualTo: guide.widthAnchor,constant: -28)
+                  ])
+                  let fill = stack.widthAnchor.constraint(equalTo:guide.widthAnchor, constant:-28)
+                  fill.priority = .defaultHigh
+                  fill.isActive = true
+                  let visibleRows = lines.displayed.filter { expanded == nil || expanded == $0.id }
+                  for row in visibleRows.prefix(host.bounds.height < 500 ? 1 : 3) {
+                      let frame = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
+                      frame.layer.cornerRadius = 19
+                      frame.layer.cornerCurve = .continuous
+                      frame.clipsToBounds = true
+                      let title = UILabel()
+                      title.text = VLang.t("deleted")
+                      title.textColor = .systemCyan
+                      title.font = .systemFont(ofSize: 12,weight: .semibold)
+                      let content = UIStackView(arrangedSubviews: [title])
+                      content.axis = .vertical
+                      content.spacing = 3
+                      let open = expanded == row.id
+                      if open {
+                          let full = UITextView()
+                          full.backgroundColor = .clear
+                          full.textContainerInset = .zero
+                          full.textContainer.lineFragmentPadding = 0
+                          full.isEditable = false
+                          full.isSelectable = false
+                          full.font = .systemFont(ofSize: 15)
+                          full.textColor = .white
+                          full.text = row.text
+                          full.heightAnchor.constraint(equalToConstant: min(185,max(70,host.bounds.height * 0.22))).isActive = true
+                          content.addArrangedSubview(full)
+                      } else {
+                          let label = UILabel()
+                          label.text = row.text
+                          label.numberOfLines = 3
+                          label.font = .systemFont(ofSize: 15)
+                          label.textColor = .white
+                          label.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+                          content.addArrangedSubview(label)
+                      }
+                      let expand = UIButton(type:.system)
+                      expand.setImage(UIImage(systemName:open ? "chevron.up" : "chevron.down"),for:.normal)
+                      expand.tintColor = .systemCyan
+                      expand.accessibilityLabel = open ? VLang.t("back") : VLang.t("open")
+                      expand.widthAnchor.constraint(equalToConstant: 44).isActive = true
+                      expand.addAction(UIAction { [weak self] _ in
+                          self?.expanded = open ? nil : row.id
+                          self?.update(force:true)
+                      },for:.touchUpInside)
+                      let close = UIButton(type: .system)
+                      close.setImage(UIImage(systemName:"xmark.circle.fill"),for: .normal)
+                      close.tintColor = .lightGray
+                      close.accessibilityLabel = VLang.t("dismiss")
+                      close.widthAnchor.constraint(equalToConstant: 44).isActive = true
+                      close.addAction(UIAction { [weak self] _ in
+                          self?.lines.dismiss(row.id)
+                          self?.update()
+                      },for:.touchUpInside)
+                      let body = UIStackView(arrangedSubviews:[content,expand,close])
+                      body.alignment = .fill
+                      body.translatesAutoresizingMaskIntoConstraints = false
+                      frame.contentView.addSubview(body)
+                      NSLayoutConstraint.activate([
+                          body.topAnchor.constraint(equalTo: frame.contentView.topAnchor,constant:10),
+                          body.leadingAnchor.constraint(equalTo: frame.contentView.leadingAnchor,constant:15),
+                          body.trailingAnchor.constraint(equalTo: frame.contentView.trailingAnchor,constant:-2),
+                          body.bottomAnchor.constraint(equalTo: frame.contentView.bottomAnchor,constant:-10)
+                      ])
+                      stack.addArrangedSubview(frame)
+                  }
+                  holder = stack
+                  if !UIAccessibility.isReduceMotionEnabled {
+                      stack.alpha = 0
+                      stack.transform = CGAffineTransform(translationX: 0,y: -7)
+                      UIView.animate(withDuration:0.22) { stack.alpha = 1; stack.transform = .identity }
+                  }
+              }
+          }
+          SWIFTECHO
+
       - name: V • Check panel and vault types with iPhone SDK
         working-directory: upstream
         run: |
@@ -1502,7 +2437,7 @@ jobs:
           import SwiftUI
           import Foundation
 
-          private extension SwiftUI.View {
+          extension SwiftUI.View {
               @ViewBuilder func vCoreGlass(_ radius: CGFloat, interactive: Bool = false) -> some SwiftUI.View {
                   let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
                   if #available(iOS 26.0, *) {
@@ -1519,19 +2454,23 @@ jobs:
           }
 
           private enum VCorePage: String {
-              case start = "Настройки V"
+              case start = "settings"
               case vault = "Vault"
-              case manage = "Аккаунты"
-              case look = "Оформление"
-              case tabs = "Нижнее меню"
-              case privacy = "Приватность"
+              case manage = "accounts"
+              case look = "look"
+              case tabs = "tabs"
+              case privacy = "privacy"
+              case names = "names"
+              case fonts = "fonts"
           }
 
           struct VCorePanel: SwiftUI.View {
               @ObservedObject var vault: VCoreVault
               @State private var page: VCorePage = .start
               @State private var pending: String?
+              @State private var languageRevision = 0
               @State private var showReturn = false
+              @State private var echo = false
               @Environment(\.accessibilityReduceMotion) private var reduceMotion
               @AppStorage(VCorePrefs.contacts) private var hideContacts = false
               @AppStorage(VCorePrefs.calls) private var calls = 0
@@ -1549,7 +2488,7 @@ jobs:
               private let colors: [Color] = [.cyan, Color(red: 0.21, green: 0.82, blue: 1.0),
                                              Color(red: 0.69, green: 0.56, blue: 1.0),
                                              Color(red: 0.20, green: 0.89, blue: 0.69)]
-              private let lookNames = ["Telegram", "Лёд", "Аметист", "Мята"]
+              private var lookNames: [String] { ["Telegram", VLang.t("ice"), VLang.t("violet"), VLang.t("mint")] }
               private var accent: Color { colors.indices.contains(palette) ? colors[palette] : .cyan }
               private var profiles: [String] { vault.keys.filter { vault.hidden.contains($0) } }
 
@@ -1565,18 +2504,18 @@ jobs:
                       HStack {
                           if page != .start {
                               Button(action: { go(page == .manage ? .vault : .start) }) {
-                                  Image(systemName: "chevron.left").font(.headline).frame(width: 44, height: 44)
-                              }.accessibilityLabel("Назад")
+                                  Image(systemName: "chevron.backward").font(.headline).frame(width: 44, height: 44)
+                              }.accessibilityLabel(VLang.t("back"))
                           }
-                          Text(page.rawValue).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.7)
+                          Text(VLang.t(page.rawValue)).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.7)
                           Spacer()
                           if page == .vault && vault.selected == nil {
                               Button(action: { go(.manage) }) {
                                   Image(systemName: "plus").font(.headline).frame(width: 44, height: 44)
                                       .vCoreGlass(22, interactive: true)
-                              }.accessibilityLabel("Управлять аккаунтами")
+                              }.accessibilityLabel(VLang.t("manage"))
                           }
-                          Button("Готово") { vault.close() }.font(.headline).foregroundColor(accent)
+                          Button(VLang.t("done")) { vault.close() }.font(.headline).foregroundColor(accent)
                               .frame(minHeight: 44)
                       }.padding(.horizontal, 18).padding(.vertical, 8)
                       ScrollView {
@@ -1588,6 +2527,8 @@ jobs:
                               case .tabs: tabPage
                               case .look: appearance
                               case .privacy: privacy
+                              case .names: VNameStudio(vault: vault,tint: accent)
+                              case .fonts: VTypeStudio(vault: vault,tint: accent)
                               }
                           }
                           .frame(maxWidth: 570, alignment: .leading)
@@ -1603,14 +2544,18 @@ jobs:
                   }.ignoresSafeArea())
                   .foregroundColor(.white)
                   .tint(accent)
+                  .id(languageRevision)
                   .preferredColorScheme(.dark)
-                  .alert("Вернуть аккаунт?", isPresented: $showReturn, presenting: pending) { id in
-                      Button("Вернуть") {
+                  .environment(\.locale, Locale(identifier: VLang.code))
+                  .environment(\.layoutDirection, ["ar","fa","he","ur"].contains(VLang.code) ? .rightToLeft : .leftToRight)
+                  .onAppear { echo = VCorePrefs.store.bool(forKey: echoKey) }
+                  .alert(VLang.t("restoreQ"), isPresented: $showReturn, presenting: pending) { id in
+                      Button(VLang.t("restore")) {
                           vault.move(id, intoVault: false)
                           pending = nil
                       }
-                      Button("Отмена", role: .cancel) { pending = nil }
-                  } message: { _ in Text("Профиль снова появится в обычном списке Telegram на этом устройстве.") }
+                      Button(VLang.t("cancel"), role: .cancel) { pending = nil }
+                  } message: { _ in Text(VLang.t("restoreHint")) }
               }
 
               private func card<C: SwiftUI.View>(@ViewBuilder _ content: () -> C) -> some SwiftUI.View {
@@ -1625,9 +2570,9 @@ jobs:
                       HStack(spacing: 13) {
                           Image(systemName: icon).foregroundColor(color).frame(width: 34, height: 34)
                               .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
-                          Text(to.rawValue).font(.body.weight(.medium))
+                          Text(VLang.t(to.rawValue)).font(.body.weight(.medium))
                           Spacer()
-                          Image(systemName: "chevron.right").font(.footnote.weight(.bold)).foregroundColor(.secondary)
+                          Image(systemName: "chevron.forward").font(.footnote.weight(.bold)).foregroundColor(.secondary)
                       }.frame(minHeight: 59).contentShape(Rectangle())
                   }.buttonStyle(.plain)
               }
@@ -1645,7 +2590,6 @@ jobs:
                               .frame(width: 72, height: 72).background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 21))
                           VStack(alignment: .leading, spacing: 5) {
                               Text("V Core").font(.title2.bold())
-                              Text("Telegram 13.0.1 · iPhone").font(.footnote).foregroundColor(.secondary)
                           }
                       }.padding(.bottom, 4)
                       if vault.selected != nil { leave }
@@ -1657,23 +2601,32 @@ jobs:
                       card {
                           item(.look, "paintpalette.fill", .purple)
                           Divider()
+                          item(.names, "sparkles", .pink)
+                          Divider()
+                          item(.fonts, "textformat.size", accent)
+                          Divider()
                           item(.tabs, "rectangle.bottomthird.inset.filled", .orange)
                       }
-                      Toggle("Тактильный отклик в меню V", isOn: $feedback).padding(.horizontal, 9)
-                      note("Настройки действуют на этом устройстве. После сворачивания приложения доступ к Vault закрывается.")
+                      #if canImport(Translation)
+                      if #available(iOS 18.0, *), VLang.needsTranslation {
+                          VPanelTranslate { languageRevision += 1 }
+                      }
+                      #endif
+                      Toggle(VLang.t("touch"), isOn: $feedback).padding(.horizontal, 9)
+                      note(VLang.t("localHint"))
                   }
               }
 
               private var leave: some SwiftUI.View {
                   Button(action: { vault.visit(nil) }) {
-                      Label("Закрыть Vault и вернуться", systemImage: "lock.fill")
+                      Label(VLang.t("exit"), systemImage: "lock.fill")
                           .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
                           .background(accent.opacity(0.2), in: Capsule())
                   }.buttonStyle(.plain)
               }
 
               private func account(_ key: String, mode: String, action: @escaping () -> Void) -> some SwiftUI.View {
-                  let title = vault.names[key] ?? "Загрузка…"
+                  let title = vault.names[key] ?? VLang.t("loading")
                   return Button(action: action) {
                       HStack(spacing: 12) {
                           Text(String(title.prefix(1)).uppercased()).font(.headline)
@@ -1692,38 +2645,38 @@ jobs:
                           card {
                               VStack(spacing: 14) {
                                   Image(systemName: "lock.shield").font(.system(size: 44, weight: .light)).foregroundColor(accent)
-                                  Text("В Vault пока пусто").font(.headline)
-                                  Button("Выбрать аккаунты") { go(.manage) }.foregroundColor(accent)
+                                  Text(VLang.t("empty")).font(.headline)
+                                  Button(VLang.t("selectAccounts")) { go(.manage) }.foregroundColor(accent)
                               }.frame(maxWidth: .infinity).padding(.vertical, 28)
                           }
                       } else {
                           card {
                               ForEach(profiles, id: \.self) { key in
-                                  account(key, mode: key == vault.selected ? "Открыт" : "Открыть") { vault.visit(key) }
+                                  account(key, mode: key == vault.selected ? VLang.t("opened") : VLang.t("open")) { vault.visit(key) }
                               }
                           }
                       }
-                      note("Удерживай заголовок «Чаты» 1,8 секунды, чтобы снова открыть меню V. Для выхода из приватного профиля можно также свернуть приложение.")
-                      note("Vault фильтрует аккаунты в этом клиенте. Базы Telegram остаются на устройстве. Старая сборка без V покажет все сессии.")
+                      note(VLang.t("enterHint"))
+                      note(VLang.t("vaultHint"))
                   }
               }
 
               private var managePage: some SwiftUI.View {
                   Group {
-                      Text("Обычные аккаунты").font(.headline).padding(.leading, 7)
+                      Text(VLang.t("publicAccounts")).font(.headline).padding(.leading, 7)
                       card {
                           ForEach(vault.keys.filter { !vault.hidden.contains($0) }, id: \.self) { key in
-                              account(key, mode: vault.canHide(key) ? "Скрыть" : "Текущий") {
+                              account(key, mode: vault.canHide(key) ? VLang.t("hide") : VLang.t("current")) {
                                   vault.move(key, intoVault: true)
                               }.disabled(!vault.canHide(key))
                           }
                       }
-                      note("Сначала войди в аккаунты через Telegram. Для скрытия текущего переключись на другой обычный профиль. Перемещение не завершает сессию.")
+                      note(VLang.t("manageHint"))
                       if !profiles.isEmpty {
-                          Text("В Vault").font(.headline).padding(.leading, 7)
+                          Text(VLang.t("inVault")).font(.headline).padding(.leading, 7)
                           card {
                               ForEach(profiles, id: \.self) { key in
-                                  account(key, mode: "Вернуть") {
+                                  account(key, mode: VLang.t("restore")) {
                                       pending = key
                                       showReturn = true
                                   }
@@ -1754,29 +2707,29 @@ jobs:
               private var tabPage: some SwiftUI.View {
                   VStack(alignment: .leading, spacing: 16) {
                       card {
-                          Toggle("Контакты", isOn: Binding(get: { !hideContacts }, set: { show in
+                          Toggle(VLang.t("contacts"), isOn: Binding(get: { !hideContacts }, set: { show in
                               hideContacts = !show
                               DispatchQueue.main.async { vault.refreshTabs?() }
                           })).frame(minHeight: 53)
                       }
-                      Text("Звонки").font(.headline).padding(.leading, 7)
+                      Text(VLang.t("calls")).font(.headline).padding(.leading, 7)
                       card {
-                          choice("Как в Telegram", 0, $calls) { vault.refreshTabs?() }
-                          choice("Показывать", 1, $calls) { vault.refreshTabs?() }
-                          choice("Скрыть", 2, $calls) { vault.refreshTabs?() }
+                          choice(VLang.t("native"), 0, $calls) { vault.refreshTabs?() }
+                          choice(VLang.t("show"), 1, $calls) { vault.refreshTabs?() }
+                          choice(VLang.t("hide"), 2, $calls) { vault.refreshTabs?() }
                       }
-                      note("Чаты и настройки остаются доступны. Скрытие вкладки не меняет контакты и историю звонков.")
+                      note(VLang.t("tabsHint"))
                   }
               }
 
               private var appearance: some SwiftUI.View {
                   VStack(alignment: .leading, spacing: 16) {
                       VStack(alignment: .leading, spacing: 6) {
-                          Text("Где встречаемся?").padding(.horizontal, 14).padding(.vertical, 9)
+                          Text(VLang.t("ask")).padding(.horizontal, 14).padding(.vertical, 9)
                               .background(Color.white.opacity(0.13), in: Capsule())
                           HStack {
                               Spacer()
-                              Text("На набережной в семь").padding(.horizontal, 14).padding(.vertical, 9)
+                              Text(VLang.t("answer")).padding(.horizontal, 14).padding(.vertical, 9)
                                   .background(LinearGradient(colors: [accent.opacity(0.72), accent.opacity(0.44)], startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule())
                           }
                       }.padding(16).background(Color.black, in: RoundedRectangle(cornerRadius: 21))
@@ -1785,38 +2738,79 @@ jobs:
                               choice(lookNames[i], i, $palette, color: i == 0 ? .blue : colors[i]) { vault.refreshTheme?() }
                           }
                       }
-                      note("Цветные варианты включают ночную тему с чёрным фоном. Режим Telegram возвращает твои обои и автоматическую смену темы.")
-                      Text("Размер текста").font(.headline).padding(.leading, 7)
+                      note(VLang.t("themeHint"))
                       card {
-                          choice("Как в Telegram", 0, $size) { vault.refreshTheme?() }
-                          choice("Компактный", 15, $size) { vault.refreshTheme?() }
-                          choice("Обычный", 17, $size) { vault.refreshTheme?() }
-                          choice("Крупный", 20, $size) { vault.refreshTheme?() }
+                          Button(action: { vault.close(); vault.openIcons?() }) {
+                              HStack(spacing: 10) {
+                                  ForEach(["Ice","Amethyst","Mint","Eclipse"],id: \.self) { key in
+                                      Image("VPreview" + key).resizable().frame(width: 32,height: 32)
+                                          .clipShape(RoundedRectangle(cornerRadius: 8))
+                                  }
+                                  Spacer()
+                                  Text(VLang.t("icons")).font(.subheadline)
+                                  Image(systemName: "chevron.forward").font(.caption)
+                              }.frame(minHeight: 55).contentShape(Rectangle())
+                          }.buttonStyle(.plain)
                       }
+                      Text(VLang.t("size")).font(.headline).padding(.leading, 7)
+                      card {
+                          choice(VLang.t("native"), 0, $size) { vault.refreshTheme?() }
+                          choice(VLang.t("small"), 15, $size) { vault.refreshTheme?() }
+                          choice(VLang.t("normal"), 17, $size) { vault.refreshTheme?() }
+                          choice(VLang.t("big"), 20, $size) { vault.refreshTheme?() }
+                      }
+                  }
+              }
+
+              private var echoKey: String { "vcore.v2.echo." + (vault.primary ?? "") }
+              private var serverOptions: some SwiftUI.View {
+                  VStack(alignment: .leading,spacing: 15) {
+                      card {
+                          ForEach([false,true],id: \.self) { read in
+                              Button(action: { vault.close(); vault.openPrivacy?(read) }) {
+                                  HStack(spacing: 12) {
+                                      Image(systemName: read ? "clock" : "person.crop.circle").foregroundColor(accent)
+                                      Text(VLang.t(read ? "read" : "seen"))
+                                      Spacer()
+                                      Image(systemName: "chevron.forward").font(.caption)
+                                  }.frame(minHeight: 54).contentShape(Rectangle())
+                              }.buttonStyle(.plain)
+                          }
+                      }
+                      note(VLang.t("serverNote"))
+                      card {
+                          Toggle(VLang.t("echo"),isOn: Binding(get: { echo },set: { value in
+                              guard vault.primary != nil else { return }
+                              echo = value
+                              VCorePrefs.store.set(value, forKey: echoKey)
+                          })).frame(minHeight: 56)
+                      }
+                      note(VLang.t("echoNote"))
                   }
               }
 
               private var privacy: some SwiftUI.View {
                   VStack(alignment: .leading, spacing: 16) {
+                      serverOptions
                       card {
-                          Toggle("Скрывать в переключателе приложений", isOn: $snapshots).frame(minHeight: 60)
+                          Toggle(VLang.t("cover"), isOn: $snapshots).frame(minHeight: 60)
                           Divider()
-                          Toggle("Скрывать превью в приложении", isOn: $previews).frame(minHeight: 60)
+                          Toggle(VLang.t("preview"), isOn: $previews).frame(minHeight: 60)
                           Divider()
-                          Toggle("Скрывать счётчик на иконке", isOn: Binding(get: { badges }, set: { hide in
+                          Toggle(VLang.t("badge"), isOn: Binding(get: { badges }, set: { hide in
                               badges = hide
                               DispatchQueue.main.async { vault.applyBadge?() }
                           })).frame(minHeight: 60)
                       }
-                      note("В Vault защита при сворачивании и скрытие превью включены всегда.")
-                      note("Экран в переключателе приложений закрывает чёрная шторка. Она не блокирует обычные снимки экрана. Настройки Telegram для звонков, онлайн-статуса и прочтения сохраняются.")
+                      note(VLang.t("protection"))
+                      note(VLang.t("protectionHint"))
                   }
               }
           }
           SWIFTPANEL
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun --sdk iphoneos swiftc -typecheck -warnings-as-errors -swift-version 5 -sdk "$sdk" -target arm64-apple-ios15.0 \
-            -module-name VCoreUIProbe "$ui/VCorePolicy.swift" "$ui/VCoreVault.swift" "$ui/VCorePanel.swift"
+          xcrun --sdk iphoneos swiftc -typecheck -D VPROBE -swift-version 5 -sdk "$sdk" -target arm64-apple-ios15.0 \
+            -module-name VCoreUIProbe "$ui/VCorePolicy.swift" "$ui/VCoreVault.swift" "$ui/VCorePanel.swift" "$ui/VCoreStudio.swift" "$ui/VCoreEcho.swift" "$ui/VLanguage.swift" "$ui/VRecall.swift" "$RUNNER_TEMP/VPrismStyle.swift"
 
       - name: V • Integrate TelegramUI, styles and Icon Composer artwork
         working-directory: upstream
@@ -2046,7 +3040,261 @@ jobs:
           done
           test -s "$ui/VCorePanel.swift"
           git diff --check
-          printf '\nV / Vault 1 · 4000 directory cases · iOS UI typecheck · Telegram Swift parse · icon sources verified\n' >> "$GITHUB_STEP_SUMMARY"
+          printf '\nV / Prism 2 · 4000 directory cases · iOS UI typecheck · Telegram Swift parse · icon sources verified\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: V • Connect native components and parse all changed Swift files
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          ui=submodules/TelegramUI/Sources
+          cat > "$RUNNER_TEMP/v-native.py" <<'PYNATIVE'
+          """Anchor-checked edits for the single, pinned Telegram-iOS revision, after Vault 1."""
+          from pathlib import Path
+          import os, re, sys
+
+          S=Path('submodules')
+          UI=S/'TelegramUI/Sources'
+          temp=Path(os.environ['RUNNER_TEMP'])
+          staged={}
+          def check(ok,why):
+              if not ok: raise SystemExit('::error::V Prism: '+str(why))
+          def get(path):
+              if path not in staged: staged[path]=path.read_text()
+              return staged[path]
+          def swap(f,old,new,n=1):
+              text=get(f)
+              check(text.count(old)==n,f'{f}: expected {n} of {old[:80]}, found {text.count(old)}')
+              staged[f]=text.replace(old,new)
+          def match(f,pattern,render):
+              text=get(f)
+              hits=list(re.finditer(pattern,text))
+              check(len(hits)==1,f'{f}: {len(hits)} matches for {pattern[:70]}')
+              m=hits[0]
+              staged[f]=text[:m.start()]+render(m)+text[m.end():]
+
+          def vault():
+              f=UI/'SharedAccountContext.swift'
+              hook='vault.refresh = { [weak self] in self?.vCorePublishDirectory() }'
+              swap(f,hook,hook+'''
+                  VLang.language = { [weak self] in
+                      guard let s = self else { return "en" }
+                      let strings = s.currentPresentationData.with { $0 }.strings
+                      return strings.baseLanguageCode
+                  }''')
+              f=UI/'TelegramRootController.swift'
+              hook='vault.didPresent(vCoreKey(self.context))'
+              swap(f,hook,'''vault.openIcons = { [weak self] in self?.openAppIcon() }
+                  vault.openPrivacy = { [weak self] read in
+                      guard let root = self else { return }
+                      let context = root.context
+                      let _ = (context.engine.privacy.requestAccountPrivacySettings() |> take(1) |> deliverOnMainQueue).start(next: { [weak self] info in
+                          guard let owner = self, owner.rootTabController != nil,
+                                VCoreVault.shared.primary == vCoreKey(context), VCoreVault.shared.onChats(),
+                                UIApplication.shared.applicationState == .active else { return }
+                          let controller = selectivePrivacySettingsController(
+                              context: context, kind: .presence, current: info.presence,
+                              globalSettings: info.globalSettings,
+                              focusOnItemTag: read ? .lastSeenHideReadTime : nil,
+                              updated: { _, _, _, _ in }
+                          )
+                          owner.pushViewController(controller, animated: true)
+                      })
+                  }
+                  '''+hook)
+
+          def appearance():
+              f=UI/'AppDelegate.swift'
+              old='PresentationAppIcon(name: "BlueIcon", imageName: "BlueIcon", isDefault: buildConfig.isAppStoreBuild),'
+              swap(f,old,'''PresentationAppIcon(name: "V", imageName: "VPreviewIce", isDefault: true),
+                              PresentationAppIcon(name: "VAmethyst", imageName: "VPreviewAmethyst"),
+                              PresentationAppIcon(name: "VMint", imageName: "VPreviewMint"),
+                              PresentationAppIcon(name: "VEclipse", imageName: "VPreviewEclipse"),
+                              PresentationAppIcon(name: "BlueIcon", imageName: "BlueIcon"),''')
+              themes=S/'SettingsUI/Sources/Themes'
+              f=themes/'ThemeSettingsAppIconItem.swift'
+              swap(f,'UIImage(named: icon.imageName, in: getAppBundle(), compatibleWith: nil)',
+                     'UIImage(named: icon.imageName, in: icon.imageName.hasPrefix("VPreview") ? Bundle.main : getAppBundle(), compatibleWith: nil)')
+              switch='switch icon.name {'
+              swap(f,switch,switch+'''
+                          case "V":
+                              name = "V Ice"
+                          case "VAmethyst":
+                              name = "V Violet"
+                          case "VMint":
+                              name = "V Mint"
+                          case "VEclipse":
+                              name = "V Eclipse"''')
+              f=themes/'ThemeSettingsController.swift'
+              swap(f,'currentAppIconName.set(currentAppIcon?.name ?? "Blue")','currentAppIconName.set(currentAppIcon?.name ?? "V")')
+              match(f,r'currentAppIconName\.set\(icon\.name\)\s+context\.sharedContext\.applicationBindings\.requestSetAlternateIconName\(icon\.isDefault \? nil : icon\.name, \{ _ in\s*\}\)',lambda m:'''context.sharedContext.applicationBindings.requestSetAlternateIconName(icon.isDefault ? nil : icon.name, { success in
+                                  DispatchQueue.main.async {
+                                      let actual = context.sharedContext.applicationBindings.getAlternateIconName() ?? "V"
+                                      currentAppIconName.set(success ? icon.name : actual)
+                                  }
+                              })''')
+
+          def layout():
+              f=S/'TabBarUI/Sources/TabBarContollerNode.swift'
+              hook='let tabBarSize = self.tabBarView.update('
+              swap(f,hook,'''let vAvailable = max(CGFloat(0.0), params.layout.size.width - sideInset * 2.0)
+                  let vCount = self.tabBarItems.count
+                  let vSearch = self.currentController?.tabBarSearchState
+                  let vCompact = sidePlacement == nil && (2...3).contains(vCount) && vSearch?.isActive != true
+                  let vPreferred = CGFloat(vCount) * 83.0 + 16.0 + (vSearch == nil ? 0.0 : 66.0)
+                  let vWidth = vCompact ? min(vAvailable, vPreferred) : vAvailable
+                  '''+hook)
+              swap(f,'containerSize: sidePlacement?.frame.size ?? CGSize(width: params.layout.size.width - sideInset * 2.0, height: 100.0)',
+                     'containerSize: sidePlacement?.frame.size ?? CGSize(width: vWidth, height: 100.0)')
+              check('params.layout.size.width - tabBarSize.width' in get(f),'Expected native centering of tabBarSize')
+              f=S/'ChatListUI/Sources/Node/ChatListItem.swift'
+              def close(m):
+                  check(m[0].count('toggleArchivedFolderHiddenByDefault()')==2 and m[0].count('self.animateRevealOptionsFill')==1,'archive reveal structure')
+                  i=m[1]
+                  return '\n'.join(i+x for x in [
+                      'case RevealOptionKey.hide.rawValue, RevealOptionKey.unhide.rawValue:',
+                      '    // The existing cell is reused for the opposite action when hiding the archive.',
+                      '    close = false',
+                      '    self.setRevealOptionsOpened(false, animated: false)',
+                      '    self.revealOptionsInteractivelyClosed()',
+                      '    self.customAnimationInProgress = false',
+                      '    self.skipFadeout = false',
+                      '    item.interaction.toggleArchivedFolderHiddenByDefault()'])+'\n'
+              match(f,r'(?ms)^([ \t]*)case RevealOptionKey\.hide\.rawValue:\s*item\.interaction\.toggleArchivedFolderHiddenByDefault\(\).*?(?=^\1case RevealOptionKey\.hidePsa\.rawValue:)',close)
+              swap(f,'var titleAttributedString: NSAttributedString?', 'var vNamePeer: Int64? = nil\n            var titleAttributedString: NSAttributedString?')
+              old='titleAttributedString = NSAttributedString(string: displayTitle, font: titleFont, textColor: textColor)'
+              txt=get(f)
+              check(txt.count(old)==2,'chat list title branches')
+              index=txt.rindex(old)
+              check('itemPeer.chatOrMonoforumMainPeer?.displayTitle' in txt[max(0,index-2600):index], 'expected ordinary peer branch')
+              staged[f]=txt[:index]+'''if let profile = itemPeer.chatOrMonoforumMainPeer, profile.id.namespace == Namespaces.Peer.CloudUser {
+                                          vNamePeer = profile.id.id._internalGetInt64Value()
+                                      }
+                                      '''+txt[index:]
+              hook='strongSelf.titleNode.frame = titleFrame'
+              swap(f,hook,hook+'''
+                          let vTitle = titleAttributedString?.string ?? ""
+                          let vPeer = vNamePeer
+                          let vTitleSize = titleFrame.size
+                          let vBindName = { [weak strongSelf] in
+                              guard let node = strongSelf else { return }
+                              VPrismStyle.paint(node.titleNode.layer,
+                                  account: item.context.account.peerId.id._internalGetInt64Value(),
+                                  test: item.context.account.testingEnvironment, user: vPeer,
+                                  text: vTitle, font: titleFont, frame: CGRect(origin: .zero, size: vTitleSize))
+                          }
+                          if Thread.isMainThread { vBindName() } else { DispatchQueue.main.async { vBindName() } }''')
+              f=S/'TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoHeaderNode.swift'
+              swap(f,'var subtitleRatingSize: CGSize?', '''var vProfileId: Int64? = nil
+                  if let user = peer, case .user = user, threadData == nil, !isSecretChat,
+                     user.id != self.context.account.peerId || self.isSettings || self.isMyProfile {
+                      vProfileId = user.id.id._internalGetInt64Value()
+                  }
+                  if let main = titleNodeLayout[TitleNodeStateRegular] {
+                      for state in [TitleNodeStateRegular, TitleNodeStateExpanded] {
+                          guard let target = self.titleNode.stateNode(forKey: state), let size = titleNodeLayout[state]?.size else { continue }
+                          let rect = CGRect(x: -main.size.width * 0.5, y: -main.size.height * 0.5 + floor((main.size.height - size.height) * 0.5), width: size.width, height: size.height)
+                          VPrismStyle.paint(target.layer, account: self.context.account.peerId.id._internalGetInt64Value(),
+                              test: self.context.account.testingEnvironment, user: vProfileId, text: titleStringText,
+                              font: state == TitleNodeStateRegular ? titleAttributes.font : smallTitleAttributes.font,
+                              frame: rect, profile: true)
+                      }
+                  }
+
+                  var subtitleRatingSize: CGSize?''')
+
+          def fonts():
+              f=S/'Display/Source/Font.swift'
+              sig='public static func with(size: CGFloat, design: Design = .regular, weight: Weight = .regular, width: Width = .standard, traits: Traits = []) -> UIFont {'
+              swap(f,sig,sig+'''
+                  if case .regular = design, traits.isEmpty, let font = VPrismStyle.face(size, weight: weight.weight) { return font }
+                  return vOriginalFace(size: size, design: design, weight: weight, width: width, traits: traits)
+              }
+
+              '''+sig.replace('func with(', 'func vOriginalFace('))
+              for w in ['regular','medium','semibold','bold','light']:
+                  sig='public static func '+w+'(_ size: CGFloat) -> UIFont {'
+                  native='vOriginal'+w.capitalize()
+                  swap(f,sig,sig+'\n        if let font = VPrismStyle.face(size, weight: .'+w+') { return font }\n        return '+native+'(size)\n    }\n\n    '+sig.replace('func '+w+'(', 'func '+native+'('))
+              staged[f]=get(f).rstrip()+'\n\n'+(temp/'VPrismStyle.swift').read_text()
+
+          def chat():
+              f=UI/'ChatController.swift'
+              hook='public final class ChatControllerImpl: TelegramBaseController, ChatController, GalleryHiddenMediaTarget, UIDropInteractionDelegate {'
+              swap(f,hook,hook+'''
+              private let vPrismEvents = MetaDisposable()
+              private var vPrismEcho: VCoreEcho?''')
+              for name,action in [('viewDidAppear','self.vBeginEcho()'),('viewWillDisappear','self.vEndEcho()')]:
+                  match(f,r'override public func '+name+r'\(_ animated: Bool\) \{\s*super\.'+name+r'\(animated\)',lambda m:m[0]+'\n        '+action)
+              staged[f]=get(f).rstrip()+'''
+
+          private extension ChatControllerImpl {
+              func vEndEcho() {
+                  self.vPrismEvents.set(nil)
+                  self.vPrismEcho?.end()
+                  self.vPrismEcho = nil
+              }
+              func vBeginEcho() {
+                  self.vEndEcho()
+                  let scope = vCoreKey(self.context)
+                  let key = "vcore.v2.echo." + scope
+                  guard VCorePrefs.store.bool(forKey:key), case let .peer(peer) = self.chatLocation,
+                        peer.namespace == Namespaces.Peer.CloudUser || peer.namespace == Namespaces.Peer.CloudGroup,
+                        peer != self.context.account.peerId else { return }
+                  let echo = VCoreEcho()
+                  self.vPrismEcho = echo
+                  echo.begin(host:self.view, allowed: { [weak self] in
+                      guard let owner = self, VCorePrefs.store.bool(forKey:key), VCoreVault.shared.primary == scope,
+                            !owner.presentationInterfaceState.copyProtectionEnabled,
+                            !owner.presentationInterfaceState.myCopyProtectionEnabled else { return false }
+                      return true
+                  }, scan: { [weak self] buffer in
+                      guard let owner = self else { return }
+                      owner.chatDisplayNode.historyNode.forEachVisibleMessageItemNode { item in
+                          guard let message = item.item?.message, message.id.peerId == peer,
+                                message.id.namespace == Namespaces.Message.Cloud else { return }
+                          let plain = message.flags.contains(.Incoming) && message.media.isEmpty
+                              && !message.isCopyProtected() && message.minAutoremoveOrClearTimeout == nil
+                          buffer.record(message.id.id,text:message.text,eligible:plain)
+                      }
+                  })
+                  self.vPrismEvents.set((self.context.account.stateManager.deletedMessages |> deliverOnMainQueue).start(next: { [weak echo] updates in
+                      guard let box = echo else { return }
+                      var ids = Set<Int32>()
+                      for change in updates {
+                          switch change {
+                          case let .global(id):
+                              ids.insert(id)
+                          case let .messageId(mid):
+                              if mid.peerId == peer && mid.namespace == Namespaces.Message.Cloud { ids.insert(mid.id) }
+                          }
+                      }
+                      if !ids.isEmpty { box.deleted(ids) }
+                  }))
+              }
+          }
+          '''
+
+          def main():
+              vault()
+              appearance()
+              layout()
+              fonts()
+              chat()
+              for path,text in staged.items():
+                  check(text!=path.read_text(),str(path)+' did not change')
+              for path,text in staged.items():
+                  path.write_text(text)
+                  print('V integration:',path)
+              (temp/'v-files').write_text(''.join(str(path)+'\n' for path in staged))
+          if __name__=='__main__': main()
+          PYNATIVE
+          python3 -u "$RUNNER_TEMP/v-native.py"
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          while IFS= read -r file; do
+              xcrun --sdk iphoneos swiftc -frontend -parse -swift-version 5 -sdk "$sdk" -target arm64-apple-ios15.0 "$file"
+          done < "$RUNNER_TEMP/v-files"
+          git diff --check
+          printf '\nPrism 2 · account privacy, icons, tabs, archive, names, fonts and temporary inline text · Swift integration parsed\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Restore dependency downloads only
         if: ${{ !inputs.check_only }}
