@@ -1,4 +1,5 @@
 name: V-Core • iPhone
+# V / Vault 1 • Telegram-iOS 13.0.1. All V sources are embedded below.
 on:
   workflow_dispatch:
     inputs:
@@ -13,11 +14,11 @@ on:
           - macos-26
           - macos-15
       check_only:
-        description: "Только проверка инструментов и тестовой IPA без ключей Telegram"
+        description: "Проверить патч V, инструменты и тестовую IPA без ключей. Не собирать клиент"
         type: boolean
         default: false
       revision:
-        description: "SHA Telegram 13.0.1 для macos-26-intel. Для автоподбора очисти поле."
+        description: "Telegram 13.0.1 для V. Оставь этот SHA. Пустое поле выберет ту же версию."
         type: string
         required: false
         default: "d687db62f3ae6a23ebf11f9db255791d036b5ecd"
@@ -104,7 +105,9 @@ jobs:
               xc[norm(version)] = (version, app)
           print('Available Xcode:', [v for v,_ in xc.values()])
           if not xc: sys.exit('::error::No stable Xcode installation found')
-          pin = os.environ.get('REQUESTED','').strip().lower()
+          pin = os.environ.get('REQUESTED','').strip().lower() or 'd687db62f3ae6a23ebf11f9db255791d036b5ecd'
+          if pin != 'd687db62f3ae6a23ebf11f9db255791d036b5ecd':
+              sys.exit('::error::V-Core Vault requires the tested 13.0.1 source revision. Restore the default SHA.')
           if pin and not re.fullmatch('[0-9a-f]{40}',pin): sys.exit('::error::Expected a full 40-character Telegram commit SHA')
           head = fetch(base+'/commits/master')['sha']
           if pin:
@@ -941,12 +944,14 @@ jobs:
                       shutil.rmtree(sub)
               for p in app.rglob('embedded.mobileprovision'):
                   p.unlink()
-              info['CFBundleDisplayName']='V Core'
+              info['CFBundleDisplayName']='V'
+              info['NSFaceIDUsageDescription']='Подтвердите доступ к настройкам V.'
+              info['VCorePatch']='Vault-1'
               plist.write_bytes(plistlib.dumps(info,fmt=plistlib.FMT_BINARY,sort_keys=False))
               run('plutil','-lint',plist)
               for path in app.glob('*.lproj/InfoPlist.strings'):
                   if subprocess.run(['plutil','-extract','CFBundleDisplayName','raw',str(path)],capture_output=True).returncode==0:
-                      run('plutil','-replace','CFBundleDisplayName','-string','V Core',path)
+                      run('plutil','-replace','CFBundleDisplayName','-string','V',path)
               binary.chmod(0o755)
               run('/bin/chmod','-R','u+rwX,go+rX',app)
               ipa=root/'V-Core.ipa'
@@ -956,7 +961,10 @@ jobs:
                   prefix='Payload/'+app.name+'/'
                   if not (z.getinfo(prefix+exe).external_attr>>16)&0o111:
                       fail('main executable lost its executable bit')
-                  if plistlib.loads(z.read(prefix+'Info.plist'))['CFBundleIdentifier']!=os.environ['BUNDLE_ID']:
+                  metadata=plistlib.loads(z.read(prefix+'Info.plist'))
+                  if metadata.get('CFBundleDisplayName')!='V' or not metadata.get('NSFaceIDUsageDescription') or metadata.get('VCorePatch')!='Vault-1':
+                      fail('V identity or Face ID usage string missing')
+                  if metadata['CFBundleIdentifier']!=os.environ['BUNDLE_ID']:
                       fail('unexpected bundle identifier in final IPA')
                   if any(Path(n).name=='embedded.mobileprovision' or n.startswith(tuple(prefix+x+'/' for x in ('PlugIns','Watch','AppClips','_CodeSignature'))) for n in z.namelist()):
                       fail('unexpected signing metadata or extension')
@@ -1000,6 +1008,1045 @@ jobs:
               main()
           PY
           python3 -u "$RUNNER_TEMP/vc-package.py" probe
+
+      - name: V • Test account filtering, recovery and tabs
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          ui=submodules/TelegramUI/Sources
+          vtest="$RUNNER_TEMP/v-core-tests"
+          mkdir -p "$vtest"
+          test -d "$ui"
+          test "$(git rev-parse HEAD)" = "d687db62f3ae6a23ebf11f9db255791d036b5ecd"
+          for f in VCorePolicy VCoreVault VCorePanel; do
+            test ! -e "$ui/$f.swift" || { echo "::error::V source already present: $f"; exit 1; }
+          done
+          cat > "$ui/VCorePolicy.swift" <<'SWIFTPOLICY'
+          // V-Core. A filtered view of a live directory, never a change to Telegram's account database.
+          struct VCoreRoute: Equatable {
+              let ids: [String]
+              let primary: String?
+              let privateID: String?
+              let needsRecovery: Bool
+
+              init(all: [String], current: String?, hidden: Set<String>, selected: String?, authorizing: Bool) {
+                  let open = all.filter { !hidden.contains($0) }
+                  if !authorizing, let id = selected, hidden.contains(id), all.contains(id) {
+                      self.ids = [id]
+                      self.primary = id
+                      self.privateID = id
+                      self.needsRecovery = false
+                  } else {
+                      self.ids = open
+                      self.primary = current.flatMap { open.contains($0) ? $0 : nil } ?? open.first
+                      self.privateID = nil
+                      self.needsRecovery = !authorizing && !all.isEmpty && open.isEmpty
+                  }
+              }
+
+              func mayHide(_ id: String) -> Bool {
+                  return privateID == nil && primary != nil && id != primary && ids.contains(id)
+              }
+
+              static func calls(native: Bool, setting: Int) -> Bool {
+                  switch setting {
+                  case 1: return true
+                  case 2: return false
+                  default: return native
+                  }
+              }
+          }
+          SWIFTPOLICY
+          cat > "$vtest/main.swift" <<'SWIFTTEST'
+          // Exhaustively check active, inactive, removed, duplicated and all-hidden directories.
+          let ids = ["a","b","c","d"]
+          let choices: [String?] = ["a","b","c","d",nil]
+          let directories: [[String]] = [ids, Array(ids.reversed()), ["b","b","d"], ["c"], []]
+          var cases = 0
+          for m in 0..<16 {
+              let hidden = Set(ids.enumerated().compactMap { (m & (1 << $0.offset)) != 0 ? $0.element : nil })
+              for all in directories {
+                  let open = all.filter { !hidden.contains($0) }
+                  for current in choices {
+                      for selected in choices {
+                          for auth in [false,true] {
+                              let r = VCoreRoute(all: all, current: current, hidden: hidden, selected: selected, authorizing: auth)
+                              if let s = selected, hidden.contains(s), all.contains(s), !auth {
+                                  precondition(r.ids == [s] && r.primary == s && r.privateID == s && !r.needsRecovery)
+                                  precondition(!ids.contains(where: r.mayHide))
+                              } else {
+                                  precondition(r.privateID == nil && r.ids == open)
+                                  precondition(r.primary == (current.flatMap { open.contains($0) ? $0 : nil } ?? open.first))
+                                  precondition(r.needsRecovery == (open.isEmpty && !all.isEmpty && !auth))
+                                  for item in ids {
+                                      precondition(r.mayHide(item) == (open.contains(item) && r.primary != item))
+                                  }
+                              }
+                              let locked = VCoreRoute(all: all, current: current, hidden: hidden, selected: nil, authorizing: auth)
+                              precondition(hidden.isDisjoint(with: locked.ids) && locked.privateID == nil)
+                              cases += 1
+                          }
+                      }
+                  }
+              }
+          }
+          precondition(cases == 4000)
+          for value in [true, false] {
+              precondition(VCoreRoute.calls(native: value, setting: 0) == value)
+              precondition(VCoreRoute.calls(native: value, setting: 1))
+              precondition(!VCoreRoute.calls(native: value, setting: 2))
+          }
+          print("V-Core directory checks passed (\(cases) cases) • tabs passed")
+          SWIFTTEST
+          macsdk="$(xcrun --sdk macosx --show-sdk-path)"
+          xcrun --sdk macosx swiftc -swift-version 5 -sdk "$macsdk" "$ui/VCorePolicy.swift" "$vtest/main.swift" -o "$vtest/check"
+          "$vtest/check"
+
+      - name: V • Install private sessions and device authentication
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          ui=submodules/TelegramUI/Sources
+          cat > "$ui/VCoreVault.swift" <<'SWIFTVAULT'
+          import Foundation
+          import UIKit
+          import LocalAuthentication
+          import CryptoKit
+          import Combine
+          import SwiftUI
+
+          enum VCorePrefs {
+              static let store = UserDefaults.standard
+              static let directory = "vcore.v1.hidden"
+              static let contacts = "vcore.v1.hideContacts"
+              static let calls = "vcore.v1.calls"
+              static let palette = "vcore.v1.palette"
+              static let size = "vcore.v1.size"
+              static let previews = "vcore.v1.noPreviews"
+              static let snapshots = "vcore.v1.snapshots"
+              static let badges = "vcore.v1.noBadge"
+              static let feedback = "vcore.v1.feedback"
+
+              // A repeatable pseudonym, not encryption. No names or phone numbers in preferences.
+              static func key(_ peer: Int64, test: Bool) -> String {
+                  let input = "vcore/1/\(test ? "test" : "live")/\(peer)"
+                  return Data(SHA256.hash(data: Data(input.utf8))).base64EncodedString()
+              }
+
+              static var hidden: Set<String> { Set(store.stringArray(forKey: directory) ?? []) }
+              static var privateOpen: Bool { VCoreVault.shared.selected != nil }
+              static var suppressPreviews: Bool { store.bool(forKey: previews) || privateOpen }
+              static var suppressBadges: Bool { store.bool(forKey: badges) || privateOpen }
+          }
+
+          // A long press is recognized only over the centered chat-list title.
+          private final class VCoreTitleTarget: NSObject, UIGestureRecognizerDelegate {
+              var enabled: () -> Bool = { false }
+              func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+                  guard let host = gestureRecognizer.view, enabled() else { return false }
+                  let p = touch.location(in: host)
+                  return abs(p.x - host.bounds.midX) < min(86, host.bounds.width * 0.21)
+                      && p.y >= host.safeAreaInsets.top && p.y < host.safeAreaInsets.top + 52
+              }
+              func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                                     shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+                  return true
+              }
+          }
+
+          // Prefer a scene-local surface. A legacy host may still be between scene attachments.
+          private final class VCoreSurface {
+              private let window: UIWindow?
+              private let controller: UIViewController
+
+              init(host: UIWindow, controller: UIViewController, level: CGFloat, key: Bool) {
+                  self.controller = controller
+                  if let scene = host.windowScene {
+                      let surface = UIWindow(windowScene: scene)
+                      self.window = surface
+                      surface.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + level)
+                      surface.backgroundColor = .black
+                      surface.rootViewController = controller
+                      if key { surface.makeKeyAndVisible() } else { surface.isHidden = false }
+                  } else {
+                      self.window = nil
+                      let parent = host.rootViewController
+                      parent?.addChild(controller)
+                      controller.view.frame = host.bounds
+                      controller.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                      host.addSubview(controller.view)
+                      controller.didMove(toParent: parent)
+                  }
+              }
+
+              func dismiss() {
+                  if let window = window {
+                      window.isHidden = true
+                      window.rootViewController = nil
+                  } else {
+                      controller.willMove(toParent: nil)
+                      controller.view.removeFromSuperview()
+                      controller.removeFromParent()
+                  }
+              }
+          }
+
+          final class VCoreVault: NSObject, ObservableObject {
+              static let shared = VCoreVault()
+              private let titleTarget = VCoreTitleTarget()
+              private weak var host: UIWindow?
+              private var cover: VCoreSurface?
+              private var panel: VCoreSurface?
+              private var recoveryButton: UIButton?
+              private var prompt: LAContext?
+              private var waitingForActive = false
+              private var epoch = 0
+              private var inactive = false
+              private var switching = false
+              private var shown: String?
+              private var authorizing = false
+              private var latest = VCoreRoute(all: [], current: nil, hidden: [], selected: nil, authorizing: false)
+              private var managed = Set<String>()
+              private var explicitUnlock = false
+              private var stopNames: (() -> Void)?
+              private var readNames: ((@escaping (String, String) -> Void) -> (() -> Void))?
+              private var nameRequest = 0
+
+              @Published private(set) var keys: [String] = []
+              @Published private(set) var names: [String: String] = [:]
+              @Published private(set) var hidden = VCorePrefs.hidden
+              @Published private(set) var selected: String?
+              @Published private(set) var primary: String?
+              var applyBadge: (() -> Void)?
+              var refresh: (() -> Void)?
+              var refreshTabs: (() -> Void)?
+              var refreshTheme: (() -> Void)?
+              var checkTelegramLock: ((@escaping (Bool) -> Void) -> Void)?
+              var onChats: () -> Bool = { false }
+
+              private override init() {
+                  super.init()
+                  VCorePrefs.store.register(defaults: [VCorePrefs.snapshots: true, VCorePrefs.feedback: true])
+                  let n = NotificationCenter.default
+                  n.addObserver(self, selector: #selector(obscure(_:)), name: UIApplication.willResignActiveNotification, object: nil)
+                  n.addObserver(self, selector: #selector(lock(_:)), name: UIApplication.didEnterBackgroundNotification, object: nil)
+                  n.addObserver(self, selector: #selector(resume(_:)), name: UIApplication.didBecomeActiveNotification, object: nil)
+              }
+
+              func attach(_ window: UIWindow?) {
+                  guard let window = window, host !== window else { return }
+                  host = window
+                  let press = UILongPressGestureRecognizer(target: self, action: #selector(hold(_:)))
+                  press.minimumPressDuration = 1.8
+                  press.allowableMovement = 12
+                  press.cancelsTouchesInView = true
+                  titleTarget.enabled = { [weak self] in
+                      guard let s = self else { return false }
+                      return s.readyForMenu && s.onChats()
+                  }
+                  press.delegate = titleTarget
+                  window.addGestureRecognizer(press)
+                  updateCover()
+              }
+
+              private var readyForMenu: Bool {
+                  return !switching && !authorizing && !inactive && prompt == nil && panel == nil
+                      && shown != nil && shown == latest.primary && UIApplication.shared.applicationState == .active
+              }
+
+              func directory(_ ids: [String], current: String?, auth: Bool,
+                             names: @escaping (@escaping (String, String) -> Void) -> (() -> Void)) -> VCoreRoute {
+                  let next = VCoreRoute(all: ids, current: current, hidden: hidden, selected: selected, authorizing: auth)
+                  let lostPrivate = selected != nil && next.privateID == nil
+                  authorizing = auth
+                  if auth || lostPrivate || (next.primary == nil && !next.needsRecovery) {
+                      discardAccess()
+                  }
+                  if lostPrivate || (shown.map { hidden.contains($0) } == true && shown != next.primary) {
+                      switching = next.primary != nil
+                  }
+                  selected = next.privateID
+                  if selected != nil { applyBadge?() }
+                  latest = next
+                  primary = next.primary
+                  var seen = Set<String>()
+                  keys = ids.filter { seen.insert($0).inserted }
+                  managed = seen
+                  readNames = names
+                  if explicitUnlock { reloadNames() }
+                  if selected != nil || !hidden.isEmpty { UIApplication.shared.shortcutItems = nil }
+                  if next.primary == nil { switching = false }
+                  updateCover()
+                  return next
+              }
+
+              // Only a matching, installed Telegram controller may end a private transition.
+              func didPresent(_ id: String) {
+                  shown = id
+                  if id == latest.primary {
+                      switching = false
+                  } else if hidden.contains(id) || selected != nil {
+                      switching = true
+                  }
+                  updateCover()
+              }
+
+              func didRemoveRoot() {
+                  shown = nil
+                  onChats = { false }
+                  refreshTabs = nil
+                  updateCover()
+              }
+
+              func canHide(_ id: String) -> Bool {
+                  return explicitUnlock && !authorizing && latest.mayHide(id) && shown != id
+              }
+
+              func move(_ id: String, intoVault: Bool) {
+                  guard panel != nil, explicitUnlock, !inactive, managed.contains(id), selected == nil else { return }
+                  var changed = hidden
+                  if intoVault {
+                      guard canHide(id) else { return }
+                      changed.insert(id)
+                  } else {
+                      guard hidden.contains(id) else { return }
+                      changed.remove(id)
+                  }
+                  VCorePrefs.store.set(changed.sorted(), forKey: VCorePrefs.directory)
+                  hidden = changed
+                  haptic()
+                  refresh?()
+              }
+
+              func visit(_ id: String?) {
+                  guard explicitUnlock, panel != nil, !inactive, !authorizing, !switching else { return }
+                  if let id = id {
+                      guard hidden.contains(id), managed.contains(id) else { return }
+                  }
+                  if id == selected { close(); return }
+                  switching = true
+                  updateCover()
+                  selected = id
+                  close()
+                  refresh?()
+              }
+
+              func close() {
+                  discardAccess()
+                  updateCover()
+              }
+
+              private func discardAccess() {
+                  epoch += 1
+                  waitingForActive = false
+                  explicitUnlock = false
+                  prompt?.invalidate()
+                  prompt = nil
+                  nameRequest += 1
+                  stopNames?()
+                  stopNames = nil
+                  if let window = panel {
+                      window.dismiss()
+                      panel = nil
+                      host?.makeKey()
+                  }
+                  names = [:]
+              }
+
+              private func reloadNames() {
+                  nameRequest += 1
+                  let stamp = nameRequest
+                  stopNames?()
+                  names = names.filter { managed.contains($0.key) }
+                  stopNames = readNames? { [weak self] key, title in
+                      guard let s = self, s.explicitUnlock, s.nameRequest == stamp, s.managed.contains(key) else { return }
+                      s.names[key] = title
+                  }
+              }
+
+              @objc private func hold(_ press: UILongPressGestureRecognizer) {
+                  guard press.state == .began, readyForMenu, onChats() else { return }
+                  let stamp = epoch
+                  checkTelegramLock? { [weak self] allowed in
+                      guard let s = self, allowed, stamp == s.epoch, s.readyForMenu, s.onChats() else { return }
+                      s.authenticate()
+                  }
+              }
+
+              @objc private func recover() {
+                  guard latest.needsRecovery, !inactive, panel == nil else { return }
+                  authenticate()
+              }
+
+              private func authenticate() {
+                  guard prompt == nil, !waitingForActive, UIApplication.shared.applicationState == .active else { return }
+                  let context = LAContext()
+                  context.localizedCancelTitle = "Отмена"
+                  guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
+                      UINotificationFeedbackGenerator().notificationOccurred(.error)
+                      return
+                  }
+                  epoch += 1
+                  let stamp = epoch
+                  prompt = context
+                  let reason = latest.needsRecovery ? "Вернуть один профиль в обычный список Telegram" : "Подтвердите доступ к настройкам V"
+                  context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { [weak self] ok, _ in
+                      DispatchQueue.main.async {
+                          guard let s = self, s.epoch == stamp else { return }
+                          s.prompt = nil
+                          guard ok, !s.authorizing, !s.switching else { return }
+                          s.waitingForActive = true
+                          s.finishLogin()
+                      }
+                  }
+              }
+
+              private func finishLogin() {
+                  guard waitingForActive, !inactive, UIApplication.shared.applicationState == .active else { return }
+                  waitingForActive = false
+                  if latest.needsRecovery {
+                      // Recover only the first authorized profile. Never bypass Telegram's own passcode screen.
+                      guard let id = keys.first, hidden.contains(id) else { return }
+                      switching = true
+                      hidden.remove(id)
+                      VCorePrefs.store.set(hidden.sorted(), forKey: VCorePrefs.directory)
+                      refresh?()
+                      return
+                  }
+                  guard readyForMenu, onChats() else { return }
+                  let stamp = epoch
+                  checkTelegramLock? { [weak self] allowed in
+                      guard let s = self, stamp == s.epoch, allowed, s.readyForMenu, s.onChats() else { return }
+                      DispatchQueue.main.async { [weak s] in
+                          guard let owner = s, owner.epoch == stamp, owner.readyForMenu, owner.onChats() else { return }
+                          owner.presentPanel()
+                      }
+                  }
+              }
+
+              @MainActor private func presentPanel() {
+                  guard let host = host else { return }
+                  explicitUnlock = true
+                  let controller = UIHostingController(rootView: VCorePanel(vault: self))
+                  controller.overrideUserInterfaceStyle = .dark
+                  controller.view.backgroundColor = .black
+                  panel = VCoreSurface(host: host, controller: controller, level: 10, key: true)
+                  reloadNames()
+                  haptic()
+              }
+
+              @objc private func obscure(_ notification: Notification) {
+                  inactive = true
+                  updateCover()
+              }
+
+              @objc private func lock(_ notification: Notification) {
+                  inactive = true
+                  let mustRestore = selected != nil
+                  if mustRestore { switching = true }
+                  updateCover()
+                  discardAccess()
+                  if mustRestore {
+                      selected = nil
+                      refresh?()
+                  }
+                  updateCover()
+              }
+
+              @objc private func resume(_ notification: Notification) {
+                  inactive = false
+                  updateCover()
+                  finishLogin()
+              }
+
+              private func updateCover() {
+                  let protect = selected != nil || panel != nil || VCorePrefs.store.bool(forKey: VCorePrefs.snapshots)
+                  let stalePrivate = shown.map { hidden.contains($0) && $0 != latest.primary } ?? false
+                  guard stalePrivate || switching || latest.needsRecovery || (inactive && protect) else {
+                      cover?.dismiss()
+                      cover = nil
+                      recoveryButton = nil
+                      return
+                  }
+                  if cover == nil, let host = host {
+                      let controller = UIViewController()
+                      controller.view.backgroundColor = .black
+                      let button = UIButton(type: .system)
+                      button.setTitle("Восстановить доступ", for: .normal)
+                      button.addTarget(self, action: #selector(recover), for: .touchUpInside)
+                      button.translatesAutoresizingMaskIntoConstraints = false
+                      controller.view.addSubview(button)
+                      NSLayoutConstraint.activate([button.centerXAnchor.constraint(equalTo: controller.view.centerXAnchor),
+                                                   button.centerYAnchor.constraint(equalTo: controller.view.centerYAnchor),
+                                                   button.heightAnchor.constraint(greaterThanOrEqualToConstant: 48)])
+                      recoveryButton = button
+                      cover = VCoreSurface(host: host, controller: controller, level: 40, key: false)
+                  }
+                  recoveryButton?.isHidden = inactive || !latest.needsRecovery
+              }
+
+              func haptic() {
+                  if VCorePrefs.store.bool(forKey: VCorePrefs.feedback) {
+                      UISelectionFeedbackGenerator().selectionChanged()
+                  }
+              }
+          }
+          SWIFTVAULT
+
+      - name: V • Check panel and vault types with iPhone SDK
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          ui=submodules/TelegramUI/Sources
+          cat > "$ui/VCorePanel.swift" <<'SWIFTPANEL'
+          import SwiftUI
+          import Foundation
+
+          private extension SwiftUI.View {
+              @ViewBuilder func vCoreGlass(_ radius: CGFloat, interactive: Bool = false) -> some SwiftUI.View {
+                  let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+                  if #available(iOS 26.0, *) {
+                      if interactive {
+                          self.glassEffect(.regular.interactive(), in: shape)
+                      } else {
+                          self.glassEffect(.regular, in: shape)
+                      }
+                  } else {
+                      self.background(.ultraThinMaterial, in: shape)
+                          .overlay(shape.stroke(Color.white.opacity(0.09), lineWidth: 1))
+                  }
+              }
+          }
+
+          private enum VCorePage: String {
+              case start = "Настройки V"
+              case vault = "Vault"
+              case manage = "Аккаунты"
+              case look = "Оформление"
+              case tabs = "Нижнее меню"
+              case privacy = "Приватность"
+          }
+
+          struct VCorePanel: SwiftUI.View {
+              @ObservedObject var vault: VCoreVault
+              @State private var page: VCorePage = .start
+              @State private var pending: String?
+              @State private var showReturn = false
+              @Environment(\.accessibilityReduceMotion) private var reduceMotion
+              @AppStorage(VCorePrefs.contacts) private var hideContacts = false
+              @AppStorage(VCorePrefs.calls) private var calls = 0
+              @AppStorage(VCorePrefs.size) private var size = 0
+              @AppStorage(VCorePrefs.palette) private var palette = 1
+              @AppStorage(VCorePrefs.feedback) private var feedback = true
+              @AppStorage(VCorePrefs.previews) private var previews = false
+              @AppStorage(VCorePrefs.snapshots) private var snapshots = true
+              @AppStorage(VCorePrefs.badges) private var badges = false
+
+              init(vault: VCoreVault) {
+                  self._vault = ObservedObject(wrappedValue: vault)
+              }
+
+              private let colors: [Color] = [.cyan, Color(red: 0.21, green: 0.82, blue: 1.0),
+                                             Color(red: 0.69, green: 0.56, blue: 1.0),
+                                             Color(red: 0.20, green: 0.89, blue: 0.69)]
+              private let lookNames = ["Telegram", "Лёд", "Аметист", "Мята"]
+              private var accent: Color { colors.indices.contains(palette) ? colors[palette] : .cyan }
+              private var profiles: [String] { vault.keys.filter { vault.hidden.contains($0) } }
+
+              private func go(_ value: VCorePage) {
+                  vault.haptic()
+                  withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.9)) {
+                      page = value
+                  }
+              }
+
+              var body: some SwiftUI.View {
+                  VStack(spacing: 0) {
+                      HStack {
+                          if page != .start {
+                              Button(action: { go(page == .manage ? .vault : .start) }) {
+                                  Image(systemName: "chevron.left").font(.headline).frame(width: 44, height: 44)
+                              }.accessibilityLabel("Назад")
+                          }
+                          Text(page.rawValue).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.7)
+                          Spacer()
+                          if page == .vault && vault.selected == nil {
+                              Button(action: { go(.manage) }) {
+                                  Image(systemName: "plus").font(.headline).frame(width: 44, height: 44)
+                                      .vCoreGlass(22, interactive: true)
+                              }.accessibilityLabel("Управлять аккаунтами")
+                          }
+                          Button("Готово") { vault.close() }.font(.headline).foregroundColor(accent)
+                              .frame(minHeight: 44)
+                      }.padding(.horizontal, 18).padding(.vertical, 8)
+                      ScrollView {
+                          VStack(alignment: .leading, spacing: 17) {
+                              switch page {
+                              case .start: home
+                              case .vault: vaultPage
+                              case .manage: managePage
+                              case .tabs: tabPage
+                              case .look: appearance
+                              case .privacy: privacy
+                              }
+                          }
+                          .frame(maxWidth: 570, alignment: .leading)
+                          .padding(18)
+                          .frame(maxWidth: .infinity)
+                      }
+                      .id(page)
+                      .transition(.opacity.combined(with: .offset(x: reduceMotion ? 0 : 12)))
+                  }
+                  .background(ZStack {
+                      Color.black
+                      RadialGradient(colors: [accent.opacity(0.19), .clear], center: .topTrailing, startRadius: 0, endRadius: 470)
+                  }.ignoresSafeArea())
+                  .foregroundColor(.white)
+                  .tint(accent)
+                  .preferredColorScheme(.dark)
+                  .alert("Вернуть аккаунт?", isPresented: $showReturn, presenting: pending) { id in
+                      Button("Вернуть") {
+                          vault.move(id, intoVault: false)
+                          pending = nil
+                      }
+                      Button("Отмена", role: .cancel) { pending = nil }
+                  } message: { _ in Text("Профиль снова появится в обычном списке Telegram на этом устройстве.") }
+              }
+
+              private func card<C: SwiftUI.View>(@ViewBuilder _ content: () -> C) -> some SwiftUI.View {
+                  VStack(alignment: .leading, spacing: 0, content: content)
+                      .padding(.horizontal, 15).padding(.vertical, 5)
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                      .vCoreGlass(23)
+              }
+
+              private func item(_ to: VCorePage, _ icon: String, _ color: Color) -> some SwiftUI.View {
+                  Button(action: { go(to) }) {
+                      HStack(spacing: 13) {
+                          Image(systemName: icon).foregroundColor(color).frame(width: 34, height: 34)
+                              .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+                          Text(to.rawValue).font(.body.weight(.medium))
+                          Spacer()
+                          Image(systemName: "chevron.right").font(.footnote.weight(.bold)).foregroundColor(.secondary)
+                      }.frame(minHeight: 59).contentShape(Rectangle())
+                  }.buttonStyle(.plain)
+              }
+
+              private func note(_ text: String) -> some SwiftUI.View {
+                  Text(text).font(.footnote).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                      .padding(.horizontal, 8)
+              }
+
+              private var home: some SwiftUI.View {
+                  Group {
+                      HStack(spacing: 15) {
+                          Text("V").font(.system(size: 44, weight: .black, design: .rounded)).italic()
+                              .foregroundStyle(LinearGradient(colors: [.white, accent], startPoint: .top, endPoint: .bottom))
+                              .frame(width: 72, height: 72).background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 21))
+                          VStack(alignment: .leading, spacing: 5) {
+                              Text("V Core").font(.title2.bold())
+                              Text("Telegram 13.0.1 · iPhone").font(.footnote).foregroundColor(.secondary)
+                          }
+                      }.padding(.bottom, 4)
+                      if vault.selected != nil { leave }
+                      card {
+                          item(.vault, "lock.shield.fill", accent)
+                          Divider()
+                          item(.privacy, "eye.slash.fill", .mint)
+                      }
+                      card {
+                          item(.look, "paintpalette.fill", .purple)
+                          Divider()
+                          item(.tabs, "rectangle.bottomthird.inset.filled", .orange)
+                      }
+                      Toggle("Тактильный отклик в меню V", isOn: $feedback).padding(.horizontal, 9)
+                      note("Настройки действуют на этом устройстве. После сворачивания приложения доступ к Vault закрывается.")
+                  }
+              }
+
+              private var leave: some SwiftUI.View {
+                  Button(action: { vault.visit(nil) }) {
+                      Label("Закрыть Vault и вернуться", systemImage: "lock.fill")
+                          .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
+                          .background(accent.opacity(0.2), in: Capsule())
+                  }.buttonStyle(.plain)
+              }
+
+              private func account(_ key: String, mode: String, action: @escaping () -> Void) -> some SwiftUI.View {
+                  let title = vault.names[key] ?? "Загрузка…"
+                  return Button(action: action) {
+                      HStack(spacing: 12) {
+                          Text(String(title.prefix(1)).uppercased()).font(.headline)
+                              .frame(width: 38, height: 38).background(accent.opacity(0.22), in: Circle())
+                          Text(verbatim: title).font(.body.weight(.medium)).lineLimit(2)
+                          Spacer()
+                          Text(mode).font(.subheadline.weight(.medium)).foregroundColor(accent)
+                      }.frame(minHeight: 61).contentShape(Rectangle())
+                  }.buttonStyle(.plain).disabled(vault.names[key] == nil)
+              }
+
+              private var vaultPage: some SwiftUI.View {
+                  Group {
+                      if vault.selected != nil { leave }
+                      if profiles.isEmpty {
+                          card {
+                              VStack(spacing: 14) {
+                                  Image(systemName: "lock.shield").font(.system(size: 44, weight: .light)).foregroundColor(accent)
+                                  Text("В Vault пока пусто").font(.headline)
+                                  Button("Выбрать аккаунты") { go(.manage) }.foregroundColor(accent)
+                              }.frame(maxWidth: .infinity).padding(.vertical, 28)
+                          }
+                      } else {
+                          card {
+                              ForEach(profiles, id: \.self) { key in
+                                  account(key, mode: key == vault.selected ? "Открыт" : "Открыть") { vault.visit(key) }
+                              }
+                          }
+                      }
+                      note("Удерживай заголовок «Чаты» 1,8 секунды, чтобы снова открыть меню V. Для выхода из приватного профиля можно также свернуть приложение.")
+                      note("Vault фильтрует аккаунты в этом клиенте. Базы Telegram остаются на устройстве. Старая сборка без V покажет все сессии.")
+                  }
+              }
+
+              private var managePage: some SwiftUI.View {
+                  Group {
+                      Text("Обычные аккаунты").font(.headline).padding(.leading, 7)
+                      card {
+                          ForEach(vault.keys.filter { !vault.hidden.contains($0) }, id: \.self) { key in
+                              account(key, mode: vault.canHide(key) ? "Скрыть" : "Текущий") {
+                                  vault.move(key, intoVault: true)
+                              }.disabled(!vault.canHide(key))
+                          }
+                      }
+                      note("Сначала войди в аккаунты через Telegram. Для скрытия текущего переключись на другой обычный профиль. Перемещение не завершает сессию.")
+                      if !profiles.isEmpty {
+                          Text("В Vault").font(.headline).padding(.leading, 7)
+                          card {
+                              ForEach(profiles, id: \.self) { key in
+                                  account(key, mode: "Вернуть") {
+                                      pending = key
+                                      showReturn = true
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private func choice(_ label: String, _ value: Int, _ binding: Binding<Int>, color: Color? = nil,
+                                  apply: @escaping () -> Void) -> some SwiftUI.View {
+                  Button(action: {
+                      binding.wrappedValue = value
+                      vault.haptic()
+                      DispatchQueue.main.async { apply() }
+                  }) {
+                      HStack(spacing: 12) {
+                          if let color = color { Circle().fill(color).frame(width: 21, height: 21) }
+                          Text(label)
+                          Spacer()
+                          if binding.wrappedValue == value {
+                              Image(systemName: "checkmark.circle.fill").foregroundColor(accent)
+                          }
+                      }.frame(minHeight: 49).contentShape(Rectangle())
+                  }.buttonStyle(.plain).accessibilityAddTraits(binding.wrappedValue == value ? .isSelected : [])
+              }
+
+              private var tabPage: some SwiftUI.View {
+                  VStack(alignment: .leading, spacing: 16) {
+                      card {
+                          Toggle("Контакты", isOn: Binding(get: { !hideContacts }, set: { show in
+                              hideContacts = !show
+                              DispatchQueue.main.async { vault.refreshTabs?() }
+                          })).frame(minHeight: 53)
+                      }
+                      Text("Звонки").font(.headline).padding(.leading, 7)
+                      card {
+                          choice("Как в Telegram", 0, $calls) { vault.refreshTabs?() }
+                          choice("Показывать", 1, $calls) { vault.refreshTabs?() }
+                          choice("Скрыть", 2, $calls) { vault.refreshTabs?() }
+                      }
+                      note("Чаты и настройки остаются доступны. Скрытие вкладки не меняет контакты и историю звонков.")
+                  }
+              }
+
+              private var appearance: some SwiftUI.View {
+                  VStack(alignment: .leading, spacing: 16) {
+                      VStack(alignment: .leading, spacing: 6) {
+                          Text("Где встречаемся?").padding(.horizontal, 14).padding(.vertical, 9)
+                              .background(Color.white.opacity(0.13), in: Capsule())
+                          HStack {
+                              Spacer()
+                              Text("На набережной в семь").padding(.horizontal, 14).padding(.vertical, 9)
+                                  .background(LinearGradient(colors: [accent.opacity(0.72), accent.opacity(0.44)], startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule())
+                          }
+                      }.padding(16).background(Color.black, in: RoundedRectangle(cornerRadius: 21))
+                      card {
+                          ForEach(0..<4, id: \.self) { i in
+                              choice(lookNames[i], i, $palette, color: i == 0 ? .blue : colors[i]) { vault.refreshTheme?() }
+                          }
+                      }
+                      note("Цветные варианты включают ночную тему с чёрным фоном. Режим Telegram возвращает твои обои и автоматическую смену темы.")
+                      Text("Размер текста").font(.headline).padding(.leading, 7)
+                      card {
+                          choice("Как в Telegram", 0, $size) { vault.refreshTheme?() }
+                          choice("Компактный", 15, $size) { vault.refreshTheme?() }
+                          choice("Обычный", 17, $size) { vault.refreshTheme?() }
+                          choice("Крупный", 20, $size) { vault.refreshTheme?() }
+                      }
+                  }
+              }
+
+              private var privacy: some SwiftUI.View {
+                  VStack(alignment: .leading, spacing: 16) {
+                      card {
+                          Toggle("Скрывать в переключателе приложений", isOn: $snapshots).frame(minHeight: 60)
+                          Divider()
+                          Toggle("Скрывать превью в приложении", isOn: $previews).frame(minHeight: 60)
+                          Divider()
+                          Toggle("Скрывать счётчик на иконке", isOn: Binding(get: { badges }, set: { hide in
+                              badges = hide
+                              DispatchQueue.main.async { vault.applyBadge?() }
+                          })).frame(minHeight: 60)
+                      }
+                      note("В Vault защита при сворачивании и скрытие превью включены всегда.")
+                      note("Экран в переключателе приложений закрывает чёрная шторка. Она не блокирует обычные снимки экрана. Настройки Telegram для звонков, онлайн-статуса и прочтения сохраняются.")
+                  }
+              }
+          }
+          SWIFTPANEL
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos swiftc -typecheck -warnings-as-errors -swift-version 5 -sdk "$sdk" -target arm64-apple-ios15.0 \
+            -module-name VCoreUIProbe "$ui/VCorePolicy.swift" "$ui/VCoreVault.swift" "$ui/VCorePanel.swift"
+
+      - name: V • Integrate TelegramUI, styles and Icon Composer artwork
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          ui=submodules/TelegramUI/Sources
+          cat > "$RUNNER_TEMP/v-apply.py" <<'PY'
+          """Apply a bounded V patch to Telegram-iOS d687db6. Run from the disposable upstream checkout."""
+          import json
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          UI = Path('submodules/TelegramUI/Sources')
+          THEMES = Path('submodules/TelegramPresentationData/Sources/PresentationData.swift')
+          ICON = Path('Telegram/Telegram-iOS/Telegram.icon')
+          STAGED = {}
+
+          def changed(path, old, new, n=1):
+              source = STAGED.get(path)
+              if source is None:
+                  source = path.read_text(encoding="utf-8")
+              count = source.count(old)
+              if count != n:
+                  raise SystemExit(f'::error::{path} expected {n} matches for {old[:85]!r}, got {count}')
+              STAGED[path] = source.replace(old, new)
+
+          def append(path, block):
+              STAGED[path] = STAGED[path].rstrip() + '\n\n' + block.strip() + '\n'
+
+          def accounts():
+              f = UI/'SharedAccountContext.swift'
+              changed(f, 'self.activeAccountsPromise.set(.single(self.activeAccountsValue!))', 'self.vCorePublishDirectory()')
+              entry = 'public func switchToAccount(id: AccountRecordId, fromSettingsController settingsController: ViewController? = nil, withChatListController chatListController: ViewController? = nil) {'
+              changed(f, entry, entry + '''
+                  if VCorePrefs.privateOpen { return }
+                  if let item = self.activeAccountsValue?.accounts.first(where: { $0.0 == id }),
+                     VCorePrefs.hidden.contains(vCoreKey(item.1)) { return }''')
+              auth = 'public func beginNewAuth(testingEnvironment: Bool) {'
+              changed(f, auth, auth + '\n        if VCorePrefs.privateOpen { return }')
+              base = 'let presentationData: Signal<PresentationData, NoError> = .single(initialPresentationDataAndSettings.presentationData)'
+              update = 'updatedPresentationData(accountManager: self.accountManager, applicationInForeground: self.applicationBindings.applicationInForeground, systemUserInterfaceStyle: mainWindow?.systemUserInterfaceStyle ?? .single(.light))'
+              changed(f, update, 'vCoreStyleRefresh.get() |> mapToSignal { _ -> Signal<PresentationData, NoError> in vCoreNativeUpdates }')
+              changed(f, base, 'let vCoreNativeUpdates = ' + update + '\n        ' + base)
+              append(f, r"""
+          private let vCoreStyleRefresh = ValuePromise<Int>(0)
+
+          func vCoreKey(_ context: AccountContext) -> String {
+              return VCorePrefs.key(context.account.peerId.id._internalGetInt64Value(), test: context.account.testingEnvironment)
+          }
+
+          extension SharedAccountContextImpl {
+              fileprivate func vCorePublishDirectory() {
+                  guard var snapshot = self.activeAccountsValue else { return }
+                  let all = snapshot.accounts
+                  let vault = VCoreVault.shared
+                  vault.refresh = { [weak self] in self?.vCorePublishDirectory() }
+                  vault.refreshTheme = { vCoreStyleRefresh.set(Int.random(in: 1...Int.max)) }
+                  vault.checkTelegramLock = { [weak self] finished in
+                      guard let s = self, let appLock = s.appLockContext as? AppLockContextImpl else {
+                          finished(false)
+                          return
+                      }
+                      let _ = (appLock.isCurrentlyLocked |> take(1) |> deliverOnMainQueue).start(next: { locked in
+                          finished(!locked)
+                      })
+                  }
+                  let route = vault.directory(all.map { vCoreKey($0.1) }, current: snapshot.primary.map { vCoreKey($0) },
+                                              auth: snapshot.currentAuth != nil, names: { [weak self] put in
+                      guard let s = self else { return {} }
+                      let presentation = s.currentPresentationData.with { $0 }
+                      var requests: [Disposable] = []
+                      for (_, context, _) in s.activeAccountsValue?.accounts ?? [] {
+                          let key = vCoreKey(context)
+                          let peer = context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
+                          requests.append((peer |> deliverOnMainQueue).start(next: { value in
+                              guard let value = value else { return }
+                              let name = value.displayTitle(strings: presentation.strings, displayOrder: presentation.nameDisplayOrder)
+                              put(key, name.isEmpty ? value.compactDisplayTitle : name)
+                          }))
+                      }
+                      return { for task in requests { task.dispose() } }
+                  })
+                  if !vault.hidden.isEmpty {
+                      let allowed = Set(route.ids)
+                      snapshot.accounts = all.filter { allowed.contains(vCoreKey($0.1)) }
+                      if snapshot.primary.map({ vCoreKey($0) }) != route.primary {
+                          snapshot.primary = snapshot.accounts.first(where: { vCoreKey($0.1) == route.primary })?.1
+                          self.switchingData = (nil, nil, nil)
+                      }
+                  }
+                  self.activeAccountsPromise.set(.single(snapshot))
+              }
+          }
+          """)
+
+          def root_controller():
+              f = UI/'TelegramRootController.swift'
+              hook = 'public var rootTabController: TabBarController?'
+              changed(f, hook, 'private var vCoreLastCalls = false\n    ' + hook)
+              for name in ['addRootControllers', 'updateRootControllers']:
+                  fn = 'public func ' + name + '(showCallsTab: Bool) {'
+                  changed(f, fn, fn+'\n        self.vCoreLastCalls = showCallsTab')
+              for value in ['contactsController', 'self.contactsController!']:
+                  line = 'controllers.append(' + value + ')'
+                  changed(f, line, 'if !VCorePrefs.store.bool(forKey: VCorePrefs.contacts) { ' + line + ' }')
+              changed(f, 'if showCallsTab {', 'if VCoreRoute.calls(native: showCallsTab, setting: VCorePrefs.store.integer(forKey: VCorePrefs.calls)) {',2)
+              changed(f, 'rootTabController.setControllers(controllers, selectedIndex: nil)', '''let previous = rootTabController.controllers.enumerated().first(where: { $0.offset == rootTabController.selectedIndex })?.element
+                  let index = controllers.firstIndex(where: { $0 === previous }) ?? (controllers.count - 2)
+                  rootTabController.setControllers(controllers, selectedIndex: index)''')
+              append(f, r"""
+          extension TelegramRootController {
+              func vCoreDidAppear() {
+                  let vault = VCoreVault.shared
+                  vault.refreshTabs = { [weak self] in
+                      guard let s = self else { return }
+                      s.updateRootControllers(showCallsTab: s.vCoreLastCalls)
+                  }
+                  vault.onChats = { [weak self] in
+                      guard let s = self, let tabs = s.rootTabController as? TabBarControllerImpl,
+                            s.viewControllers.last === tabs,
+                            let chats = tabs.controllers.firstIndex(where: { $0 is ChatListController }) else { return false }
+                      return tabs.selectedIndex == chats
+                  }
+                  vault.didPresent(vCoreKey(self.context))
+              }
+          }
+          """)
+              f = UI/'AppDelegate.swift'
+              for ref, callback in [('self.window = window','VCoreVault.shared.attach(self.window)'),
+                                    ('self.mainWindow.topLevelOverlayControllers = [context.sharedApplicationContext.overlayMediaController, context.notificationController]','context.rootController.vCoreDidAppear()'),
+                                    ('self.mainWindow.viewController = nil','VCoreVault.shared.didRemoveRoot()')]:
+                  changed(f, ref+'\n', ref+'\n'+' '*(8 if ref.startswith('self.window') else (16 if ref.endswith('nil') else 20))+callback+'\n')
+              changed(f, 'if items.isEmpty {\n                    UIApplication.shared.shortcutItems = nil',
+                      'if items.isEmpty || !VCorePrefs.hidden.isEmpty {\n                    UIApplication.shared.shortcutItems = nil')
+              changed(f, 'UIApplication.shared.applicationIconBadgeNumber = Int(count)',
+                      '''VCoreVault.shared.applyBadge = {
+                          UIApplication.shared.applicationIconBadgeNumber = VCorePrefs.suppressBadges ? 0 : Int(count)
+                      }
+                      VCoreVault.shared.applyBadge?()''')
+              changed(UI/'ApplicationContext.swift','if inAppNotificationSettings.displayPreviews {',
+                      'if inAppNotificationSettings.displayPreviews && !VCorePrefs.suppressPreviews {')
+
+          def themes():
+              # Keep Telegram's native theme machinery and all saved wallpaper settings intact.
+              for name in ['theme', 'themeValue']:
+                  needle = 'let '+name+' = makePresentationTheme(mediaBox: accountManager.mediaBox, themeReference: effectiveTheme,'
+                  old, = [line for line in THEMES.read_text().splitlines() if needle in line]
+                  pad = old[:len(old)-len(old.lstrip())]
+                  lines = [
+                      'let vcPalette = (UserDefaults.standard.object(forKey: "vcore.v1.palette") as? Int) ?? 1',
+                      'let vcDark = (1...3).contains(vcPalette)',
+                      'let '+name+': PresentationTheme',
+                      'if vcDark {',
+                      '    let vcAccent: UIColor',
+                      '    let vcBubbles: [UInt32]',
+                      '    switch vcPalette {',
+                      '    case 2:',
+                      '        vcAccent = UIColor(red: 0.69, green: 0.56, blue: 1, alpha: 1)',
+                      '        vcBubbles = [0x8150D0, 0x5644B4]',
+                      '    case 3:',
+                      '        vcAccent = UIColor(red: 0.20, green: 0.89, blue: 0.69, alpha: 1)',
+                      '        vcBubbles = [0x008772, 0x006556]',
+                      '    default:',
+                      '        vcAccent = UIColor(red: 0.21, green: 0.82, blue: 1, alpha: 1)',
+                      '        vcBubbles = [0x0087B8, 0x005B92]',
+                      '    }',
+                      '    '+name+' = makePresentationTheme(mediaBox: accountManager.mediaBox, themeReference: .builtin(.night), accentColor: vcAccent, bubbleColors: vcBubbles, wallpaper: .color(0)) ?? defaultPresentationTheme',
+                      '} else {',
+                      '    '+old.strip().removeprefix('let '),
+                      '}',
+                  ]
+                  changed(THEMES,old,'\n'.join(pad+line for line in lines))
+              changed(THEMES,'chatWallpaper: effectiveChatWallpaper, chatFontSize: chatFontSize',
+                      'chatWallpaper: vcDark ? .color(0) : effectiveChatWallpaper, chatFontSize: chatFontSize',2)
+              marker='private func resolveFontSize(settings: PresentationThemeSettings) -> (chat: PresentationFontSize, lists: PresentationFontSize) {'
+              changed(THEMES,marker,marker+'''
+              let vCorePoints = UserDefaults.standard.integer(forKey: "vcore.v1.size")
+              if [15, 17, 20].contains(vCorePoints) {
+                  let vCoreSize = PresentationFontSize(systemFontSize: CGFloat(vCorePoints))
+                  return (vCoreSize, vCoreSize)
+              }''')
+
+          def icon():
+              # Supply new artwork in the two existing Icon Composer slots.
+              data = json.loads((ICON/'icon.json').read_text())
+              front,back = data['groups'][0]['layers']
+              if [front['image-name'],back['image-name']] != ['Plane.svg','Oval.svg']:
+                  raise SystemExit("::error::Unrecognized Telegram Icon Composer layout")
+              front['name'], back['name'] = 'V', 'Night'
+              def gradient(a,b):
+                  return {'linear-gradient':['srgb:'+a+',1.00000','srgb:'+b+',1.00000']}
+              for layer, day, night in [
+                  (front, gradient('0.875,0.996,1.000','0.110,0.741,1.000'),
+                          gradient('0.933,1.000,1.000','0.173,0.808,1.000')),
+                  (back, gradient('0.086,0.255,0.388','0.012,0.036,0.085'),
+                         gradient('0.038,0.146,0.235','0.000,0.008,0.021'))
+              ]:
+                  layer['fill-specializations'] = [{'value':day},{'appearance':'dark','value':night}]
+              STAGED[ICON/'icon.json'] = json.dumps(data, ensure_ascii=False, indent=2)+'\n'
+              for layer, color, path in [(front, '#65DCFF', 'M193 246 Q168 246 178 273 L401 751 Q417 786 458 786 H562 Q601 786 618 750 L850 273 Q864 246 832 246 H689 Q666 246 655 271 L510 605 L373 269 Q364 246 339 246 Z'),
+                                         (back, '#082337', 'M0 0H1024V1024H0Z')]:
+                  f=ICON/'Assets'/layer['image-name']
+                  if not f.is_file(): raise SystemExit('::error::Missing Icon Composer asset '+str(f))
+                  svg=f'<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024"><path fill="{color}" d="{path}"/></svg>\n'
+                  ET.fromstring(svg)
+                  STAGED[f]=svg
+
+          def main():
+              if '"Sources/**/*.swift"' not in (UI.parent/'BUILD').read_text():
+                  raise SystemExit('::error::TelegramUI no longer includes Sources/**/*.swift')
+              accounts()
+              root_controller()
+              themes()
+              icon()
+              for path, text in STAGED.items():
+                  path.write_text(text, encoding='utf-8')
+                  print('V-Core:',path)
+              print('V-Core: all required anchors matched')
+
+          if __name__ == '__main__':
+              main()
+          PY
+          python3 -u "$RUNNER_TEMP/v-apply.py"
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          for file in "$ui"/{AppDelegate,ApplicationContext,SharedAccountContext,TelegramRootController}.swift submodules/TelegramPresentationData/Sources/PresentationData.swift; do
+            xcrun --sdk iphoneos swiftc -frontend -parse -swift-version 5 -sdk "$sdk" -target arm64-apple-ios15.0 "$file"
+          done
+          test -s "$ui/VCorePanel.swift"
+          git diff --check
+          printf '\nV / Vault 1 · 4000 directory cases · iOS UI typecheck · Telegram Swift parse · icon sources verified\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Restore dependency downloads only
         if: ${{ !inputs.check_only }}
