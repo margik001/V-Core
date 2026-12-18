@@ -1,5 +1,5 @@
 name: V-Core • iPhone
-# V / Prism 2 • Telegram-iOS 13.0.1. All V sources are embedded below.
+# V / Prism 2.0.1 • Telegram-iOS 13.0.1. All V sources are embedded below.
 on:
   workflow_dispatch:
     inputs:
@@ -3220,7 +3220,9 @@ jobs:
           def chat():
               f=UI/'ChatController.swift'
               hook='public final class ChatControllerImpl: TelegramBaseController, ChatController, GalleryHiddenMediaTarget, UIDropInteractionDelegate {'
-              swap(f,hook,hook+'''
+              # This declaration ends in four spaces in d687db6. Consume only its horizontal
+              # suffix, so it cannot migrate to the new property, and keep the original newline.
+              match(f,re.escape(hook)+r'[ \t]*(?=\n)',lambda _:hook+'''
               private let vPrismEvents = MetaDisposable()
               private var vPrismEcho: VCoreEcho?''')
               for name,action in [('viewDidAppear','self.vBeginEcho()'),('viewWillDisappear','self.vEndEcho()')]:
@@ -3294,7 +3296,7 @@ jobs:
               xcrun --sdk iphoneos swiftc -frontend -parse -swift-version 5 -sdk "$sdk" -target arm64-apple-ios15.0 "$file"
           done < "$RUNNER_TEMP/v-files"
           git diff --check
-          printf '\nPrism 2 · account privacy, icons, tabs, archive, names, fonts and temporary inline text · Swift integration parsed\n' >> "$GITHUB_STEP_SUMMARY"
+          printf '\nPrism 2.0.1 · account privacy, icons, tabs, archive, names, fonts and temporary inline text · Swift integration parsed\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Restore dependency downloads only
         if: ${{ !inputs.check_only }}
