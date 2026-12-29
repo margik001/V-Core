@@ -1,5 +1,5 @@
 name: V-Core • iPhone
-# V / Prism 2.3.0 • Telegram-iOS 13.0.1. All V sources are embedded below.
+# V / Prism 2.3.1 • Telegram-iOS 13.0.1. All V sources are embedded below.
 # Companions and interface effects are optional. No extra repository assets are needed.
 on:
   workflow_dispatch:
@@ -1132,7 +1132,7 @@ jobs:
                   p.unlink()
               info['CFBundleDisplayName']='V'
               info['NSFaceIDUsageDescription']='Подтвердите доступ к настройкам V.'
-              info['VCorePatch']='Prism-2.3.0'
+              info['VCorePatch']='Prism-2.3.1'
               manifest=add_prism(app,info)
               plist.write_bytes(plistlib.dumps(info,fmt=plistlib.FMT_BINARY,sort_keys=False))
               run('plutil','-lint',plist)
@@ -1150,7 +1150,7 @@ jobs:
                       fail('main executable lost its executable bit')
                   metadata=plistlib.loads(z.read(prefix+'Info.plist'))
                   verify_prism(z,prefix,metadata,manifest)
-                  if metadata.get('CFBundleDisplayName')!='V' or not metadata.get('NSFaceIDUsageDescription') or metadata.get('VCorePatch')!='Prism-2.3.0':
+                  if metadata.get('CFBundleDisplayName')!='V' or not metadata.get('NSFaceIDUsageDescription') or metadata.get('VCorePatch')!='Prism-2.3.1':
                       fail('V identity or Face ID usage string missing')
                   if metadata['CFBundleIdentifier']!=os.environ['BUNDLE_ID']:
                       fail('unexpected bundle identifier in final IPA')
@@ -2897,7 +2897,7 @@ jobs:
           ui=submodules/TelegramUI/Sources
           core=submodules/TelegramCore/Sources
           cat > "$RUNNER_TEMP/v-history.py" <<'PYHISTORY'
-          """Prism 2.3.0 hooks, pinned Telegram-iOS d687db6. Stage and verify before writing."""
+          """Prism 2.3.1 hooks, pinned Telegram-iOS d687db6. Stage and verify before writing."""
           from pathlib import Path
           import os, re, textwrap
 
@@ -2910,7 +2910,7 @@ jobs:
 
           def check(ok, why):
               if not ok:
-                  raise SystemExit("::error::Prism 2.3.0: " + str(why))
+                  raise SystemExit("::error::Prism 2.3.1: " + str(why))
 
           def source(path):
               if path not in changes:
@@ -3097,7 +3097,7 @@ jobs:
                   check(bool(t) and (not p.exists() or t != p.read_text()),str(p)+' unchanged')
               for p,t in changes.items():
                   p.write_text(t)
-                  print('Prism 2.3.0:',p)
+                  print('Prism 2.3.1:',p)
               with (tmp/'v-files').open('a') as out:
                   for p in [*changes,core/'VPrismLocal.swift',ui/'VCoreQuiet.swift']:
                       print(p,file=out)
@@ -4533,6 +4533,9 @@ jobs:
           ui=submodules/TelegramUI/Sources
           cat > "$ui/VPetPhysics.swift" <<'VENDVPETPHYSICS'
           import Foundation
+          #if canImport(CoreGraphics)
+          import CoreGraphics
+          #endif
 
           // The stored anchor is independent of orientation, available height and glyph size.
           // Automatic excursions never overwrite the position chosen by a drag.
@@ -4765,6 +4768,9 @@ jobs:
           mkdir -p "$spec"
           cat > "$spec/main.swift" <<'VRUNTEST'
           import Foundation
+          #if canImport(CoreGraphics)
+          import CoreGraphics
+          #endif
 
           // Compile and run the actual shared geometry, symbol generation and PCM builder.
           let cases: [CGRect] = [
@@ -6343,7 +6349,7 @@ jobs:
           done
           test -s "$ui/VCorePanel.swift"
           git diff --check
-          printf '\nV / Prism 2.3.0 · 4000 directory cases · ASCII pets · PCM effects · iOS UI typecheck · Telegram Swift parse · icon sources verified\n' >> "$GITHUB_STEP_SUMMARY"
+          printf '\nV / Prism 2.3.1 · 4000 directory cases · ASCII pets · PCM effects · iOS UI typecheck · Telegram Swift parse · icon sources verified\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: V • Connect native components and parse all changed Swift files
         working-directory: upstream
@@ -6539,7 +6545,7 @@ jobs:
               xcrun --sdk iphoneos swiftc -frontend -parse -swift-version 5 -sdk "$sdk" -target arm64-apple-ios15.0 "$file"
           done < "$RUNNER_TEMP/v-files"
           git diff --check
-          printf '\nPrism 2.3.0 · SwiftSignalKit read and combine checks, three-process encrypted local history, 32 privacy combinations, dark lens, title masks, fonts, icons and archive · Swift integration parsed\n' >> "$GITHUB_STEP_SUMMARY"
+          printf '\nPrism 2.3.1 · SwiftSignalKit read and combine checks, three-process encrypted local history, 32 privacy combinations, dark lens, title masks, fonts, icons and archive · Swift integration parsed\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Restore dependency downloads only
         if: ${{ !inputs.check_only }}
